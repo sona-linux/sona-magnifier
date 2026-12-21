@@ -6,8 +6,9 @@ For tests, SONA_MAGNIFIER_SPEECH_LOG=FILE writes what would be said to
 FILE instead, and nothing is spoken.
 """
 
+import json
 import os
-import threading
+import socket
 import time
 
 from gi.repository import GLib
@@ -19,7 +20,6 @@ class Speaker:
         self.client = None
         self.speaking = False
         self.log_path = os.environ.get("SONA_MAGNIFIER_SPEECH_LOG")
-        self.lock = threading.Lock()
         self.error = None
 
     # ----- connection -----
@@ -131,8 +131,15 @@ class Speaker:
         return False
 
     def announce(self, text):
-        """A short message about a change ("Zoom 3 times")."""
-        if self.settings["speak_changes"]:
+        """A short message about a change ("Zoom 3 times"). Said by the
+        screen reader when one is running on Sona (one voice, and its own
+        stop key works), else through Speech Dispatcher."""
+        if not self.settings["speak_changes"]:
+            return
+        if self.log_path:
+            self.say(text, priority="message")
+            return
+        if not to_reader(text):
             self.say(text, priority="message")
 
     def stop(self):
@@ -157,6 +164,25 @@ class Speaker:
 
     def close(self):
         self._drop()
+
+
+def to_reader(text):
+    """Hands the text to the screen reader to say in its own voice: Linda's
+    agentSpeech add-on or Orca's sona_agent_speech extension, the way Sona's
+    own notices do (sona-notify). False if no screen reader took it."""
+    folder = os.environ.get("XDG_RUNTIME_DIR")
+    if not folder:
+        return False
+    request = json.dumps({"kind": "alert", "text": text, "source": "Sona Magnifier",
+                          "pids": []}).encode() + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(os.path.join(folder, "sona-agent-speech.sock"))
+            s.sendall(request)
+            return s.recv(16) == b"ok\n"
+    except OSError:
+        return False
 
 
 def _cb(name):

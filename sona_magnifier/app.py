@@ -40,9 +40,21 @@ Type=Application
 Name=Sona Magnifier
 Comment=Start the screen magnifier at log in
 Exec=sona-magnifier --background
+TryExec=sona-magnifier
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 """
+
+
+def desktop_owns_keys():
+    """Sona's desktop has the Super+Alt keys itself (they run
+    sona-magnifier --toggle and so on), so the magnifier leaves them alone
+    there: two programs cannot both grab one key. SONA_MAGNIFIER_KEYS=own
+    makes it grab them anyway; =desktop leaves them on any desktop."""
+    forced = os.environ.get("SONA_MAGNIFIER_KEYS")
+    if forced in ("own", "desktop"):
+        return forced == "desktop"
+    return "Sona" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
 
 
 def autostart_path():
@@ -87,7 +99,7 @@ class App(Gtk.Application):
         first = not self.started
         if first:
             self.started = True
-            if self.settings["hotkeys"]:
+            if self.settings["hotkeys"] and not desktop_owns_keys():
                 self.keys.start()
             self._update_tracking()
             if opts.get("background"):
@@ -175,7 +187,12 @@ class App(Gtk.Application):
     def turn_on(self, say=True):
         ok = self.magnifier.start()
         if not ok:
-            self.tell("The magnifier could not start: %s" % self.magnifier.error)
+            text = "The magnifier could not start: %s" % self.magnifier.error
+            if say:
+                self.tell(text)
+            else:
+                # Started with the desktop: never speak over the login.
+                print(text, file=sys.stderr)
         elif say:
             self.tell("Magnifier on, zoom " + zoom_words(self.settings["zoom"]))
         self._update_tracking()
@@ -245,7 +262,10 @@ class App(Gtk.Application):
 
     def _setting_changed(self, key, value):
         if key == "hotkeys":
-            self.keys.start() if value else self.keys.stop()
+            if value and not desktop_owns_keys():
+                self.keys.start()
+            else:
+                self.keys.stop()
         elif key in ("follow_focus", "follow_caret"):
             self._update_tracking()
         elif key.startswith("speech_"):
@@ -282,8 +302,5 @@ class App(Gtk.Application):
 
 
 def main():
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("DISPLAY"):
-        print("Sona Magnifier needs an X11 desktop.", file=sys.stderr)
-        return 1
     app = App()
     return app.run(sys.argv)

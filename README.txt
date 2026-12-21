@@ -42,6 +42,13 @@ Each change is shown in big yellow letters at the top of the screen, and
 said aloud. To stop it being said, turn off "Say magnifier changes
 aloud" on the Reading aloud page of the settings.
 
+On Sona's desktop the keys belong to the desktop itself: they work in
+every program, and the first press starts Sona Magnifier. Elsewhere (MATE,
+other X11 desktops) Sona Magnifier grabs them while it runs.
+
+When it starts, magnification is off until Super+Alt+M, unless "Turn the
+magnifier on when it starts" is ticked in its settings.
+
 The same actions work from a terminal, for example:
 
   sona-magnifier --zoom-in

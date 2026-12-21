@@ -35,7 +35,9 @@ DEFAULTS = {
     "speech_volume": 100,
     # Start and keys
     "hotkeys": True,
-    "on_at_start": True,
+    # Off: started with the desktop (Sona's desktop does), the magnifier
+    # waits with magnification off until Super+Alt+M.
+    "on_at_start": False,
     "start_at_login": False,
 }
 
@@ -67,6 +69,8 @@ class Settings(dict):
                 saved = json.load(f)
         except (OSError, ValueError):
             return
+        if not isinstance(saved, dict):
+            return          # a damaged file must not stop the magnifier
         for key, value in saved.items():
             if key in DEFAULTS and isinstance(value, type(DEFAULTS[key])) \
                     or (key in DEFAULTS and isinstance(DEFAULTS[key], float)
@@ -75,13 +79,21 @@ class Settings(dict):
         self["zoom"] = clamp_zoom(float(self["zoom"]))
 
     def save(self):
-        os.makedirs(config_dir(), exist_ok=True)
-        path = settings_path()
-        tmp = path + ".new"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(dict(self), f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp, path)
+        """Only what differs from the defaults is kept, so a better default
+        in a later version still reaches everyone who never changed it.
+        False if it could not be written (a full or read-only home)."""
+        changed = {k: v for k, v in self.items() if DEFAULTS.get(k) != v}
+        try:
+            os.makedirs(config_dir(), exist_ok=True)
+            path = settings_path()
+            tmp = path + ".new"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(changed, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
 
     def set(self, key, value):
         """Change a setting, save it, and tell everyone who listens."""

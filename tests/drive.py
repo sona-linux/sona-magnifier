@@ -98,8 +98,11 @@ def expect_spoken(name, text, timeout=4.0):
 
 
 def setting(key_):
+    # The file keeps only what differs from the defaults.
+    sys.path.insert(0, os.path.join(T, "src"))
+    from sona_magnifier.settings import DEFAULTS
     with open(SETTINGS, encoding="utf-8") as f:
-        return json.load(f).get(key_)
+        return json.load(f).get(key_, DEFAULTS.get(key_))
 
 
 # ----- before the magnifier -----
@@ -265,6 +268,41 @@ except subprocess.TimeoutExpired:
     main.kill()
     check("--quit ends the program", False)
 expect_px("after quitting, the screen is plain", 150, 150, RED)
+
+# ----- on Sona's desktop: started with the session, the desktop owns the keys -----
+with open(SETTINGS, encoding="utf-8") as f:
+    saved = json.load(f)
+saved.pop("on_at_start", None)          # the default: off when it starts
+with open(SETTINGS, "w", encoding="utf-8") as f:
+    json.dump(saved, f)
+sona_env = dict(os.environ, XDG_CURRENT_DESKTOP="Sona")
+
+
+def sona_mag(*args):
+    return subprocess.Popen(["sona-magnifier", *args], env=sona_env,
+                            stderr=open(os.path.join(T, "mag.err"), "a"))
+
+
+mouse(150, 150)
+before = len(spoken())
+service = sona_mag("--background")
+time.sleep(3)
+check("Sona desktop: started in the background, magnification stays off",
+      near(px(150, 150), RED) and "Magnifier on" not in spoken()[before:])
+key("super+alt+m")
+time.sleep(1.5)
+check("Sona desktop: the magnifier does not grab Super+Alt+M itself",
+      near(px(150, 150), RED) and "Magnifier on" not in spoken()[before:])
+sona_mag("--toggle").wait(timeout=10)
+expect_spoken("Sona desktop: sona-magnifier --toggle (what the desktop's key runs) turns it on",
+              "message: Magnifier on")
+sona_mag("--quit").wait(timeout=10)
+try:
+    service.wait(timeout=8)
+    check("Sona desktop: --quit ends it", True)
+except subprocess.TimeoutExpired:
+    service.kill()
+    check("Sona desktop: --quit ends it", False)
 
 failed = [n for n, ok in results if not ok]
 print("\n%d checks, %d failed" % (len(results), len(failed)))

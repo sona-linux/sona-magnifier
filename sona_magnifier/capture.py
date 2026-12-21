@@ -44,6 +44,7 @@ class ScreenCapture:
         self.d.set_error_handler(self._x_error)
         for ext in ("Composite", "DAMAGE", "XFIXES"):
             if not self.d.has_extension(ext):
+                self.d.close()
                 raise RuntimeError(
                     "The X server has no %s extension; the magnifier needs it." % ext)
         self.d.composite_query_version()

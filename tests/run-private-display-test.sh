@@ -32,7 +32,8 @@ cat > "$SMT/config/sona-magnifier/settings.json" <<'JSON'
  "on_at_start": true, "speak_changes": true}
 JSON
 
-env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS \
+  -u XDG_CURRENT_DESKTOP -u SONA_MAGNIFIER_KEYS \
   SMT="$SMT" SMT_SCREEN="${SMT_SCREEN:-1280x800x24}" SMT_DRIVER="${SMT_DRIVER:-drive.py}" \
   PATH="$SMT/bin:$PATH" \
   HOME="$SMT/home" \

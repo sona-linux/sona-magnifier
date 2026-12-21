@@ -9,7 +9,7 @@ description = "A screen magnifier for people with low vision, with lens and full
 requires-python = ">=3.10"
 
 [project.scripts]
-sona-magnifier = "sona_magnifier.app:main"
+sona-magnifier = "sona_magnifier.launch:main"
 
 [tool.setuptools]
 packages = ["sona_magnifier"]

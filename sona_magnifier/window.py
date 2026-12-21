@@ -304,7 +304,13 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
     def _keys_page(self):
         grid, page = self._grid()
-        self._check(grid, "Use Sona Magnifier's _keys", "hotkeys")
+        from .app import desktop_owns_keys
+        if desktop_owns_keys():
+            self._note(grid, "On Sona's desktop these keys belong to the desktop: they "
+                             "work in every program, also before Sona Magnifier has "
+                             "started. Sona Manager's Keyboard Shortcuts page lists them.")
+        else:
+            self._check(grid, "Use Sona Magnifier's _keys", "hotkeys")
         self._check(grid, "Start Sona Magnifier when I _log in", "start_at_login")
         self._check(grid, "Turn the magnifier _on when it starts", "on_at_start")
         view = Gtk.TextView()

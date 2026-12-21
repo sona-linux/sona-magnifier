@@ -60,7 +60,12 @@ class Hotkeys:
                                   X.GrabModeAsync, X.GrabModeAsync)
                 self.d.sync()
                 if len(errors) > before:
-                    # Another program has this key already.
+                    # Another program has this key already. Give back the
+                    # variants that were granted (Caps Lock, Num Lock),
+                    # or the key would be swallowed while one is on.
+                    for lock in _LOCKS:
+                        root.ungrab_key(code, SUPER_ALT | lock)
+                    self.d.sync()
                     self.failed.append(name)
                     continue
                 self.bindings[code] = action
@@ -85,8 +90,27 @@ class Hotkeys:
         self.bindings = {}
 
     def _ready(self, *args):
+        try:
+            return self._events()
+        except Exception:       # the X connection went away
+            self.watch = None
+            d, self.d, self.bindings = self.d, None, {}
+            try:
+                d.close()
+            except Exception:
+                pass
+            return False
+
+    def _events(self):
         while self.d is not None and self.d.pending_events():
             e = self.d.next_event()
+            if e.type == X.MappingNotify and e.request == X.MappingKeyboard:
+                # Another keyboard layout: the keys may sit on other
+                # keycodes now. Grab them again.
+                self.d.refresh_keyboard_mapping(e)
+                self.stop()
+                self.start()
+                return False        # start() made a new watch
             if e.type not in (X.KeyPress, X.KeyRelease):
                 continue
             action = self.bindings.get(e.detail)
