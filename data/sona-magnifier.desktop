@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sona Magnifier
+GenericName=Screen Magnifier
+Comment=Magnify the screen, change its colors, and read highlighted text aloud
+Exec=sona-magnifier
+Icon=zoom-in
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=magnifier;zoom;low vision;lens;invert;contrast;
+StartupNotify=false

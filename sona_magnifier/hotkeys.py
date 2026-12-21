@@ -1,0 +1,98 @@
+"""The magnifier's own keys, grabbed from the X server, so they work in
+every program. All are Super (Windows key) + Alt + a key: Sona's desktop,
+Linda and Orca do not use those.
+"""
+
+import time
+
+from gi.repository import GLib
+from Xlib import X, XK, display, error
+
+SUPER_ALT = X.Mod4Mask | X.Mod1Mask
+
+# (key names, action, what it does, as shown in the Keys list)
+KEYS = [
+    (["m"], "toggle", "Super+Alt+M: turn the magnifier on or off"),
+    (["equal", "plus", "KP_Add"], "zoom-in", "Super+Alt+Plus (or Equals): zoom in"),
+    (["minus", "KP_Subtract"], "zoom-out", "Super+Alt+Minus: zoom out"),
+    (["v"], "view", "Super+Alt+V: switch between full screen and lens"),
+    (["i"], "invert", "Super+Alt+I: invert colors on or off"),
+    (["c"], "next-colors", "Super+Alt+C: next color scheme"),
+    (["s"], "speak", "Super+Alt+S: read the highlighted text aloud; "
+                     "press again to stop"),
+    (["bracketright"], "lens-bigger", "Super+Alt+Right Bracket: make the lens bigger"),
+    (["bracketleft"], "lens-smaller", "Super+Alt+Left Bracket: make the lens smaller"),
+    (["o"], "settings", "Super+Alt+O: open Sona Magnifier's settings"),
+]
+
+# Num Lock (Mod2) and Caps Lock must not stop a key from working.
+_LOCKS = [0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask]
+
+
+class Hotkeys:
+    def __init__(self, on_action):
+        self.on_action = on_action
+        # When one of our keys was last pressed or let go. While a key is
+        # held, the X server gives us the keyboard, and the program that had
+        # it says "focused" again when it gets it back; that is not a move.
+        self.last_activity = 0.0
+        self.d = None
+        self.watch = None
+        self.bindings = {}        # keycode -> action
+        self.failed = []
+
+    def start(self):
+        if self.d is not None:
+            return
+        self.d = display.Display()
+        self.failed = []
+        errors = []
+        self.d.set_error_handler(lambda err, req: errors.append(err))
+        root = self.d.screen().root
+        for names, action, _ in KEYS:
+            for name in names:
+                code = self.d.keysym_to_keycode(XK.string_to_keysym(name))
+                if not code or code in self.bindings:
+                    continue
+                before = len(errors)
+                for lock in _LOCKS:
+                    root.grab_key(code, SUPER_ALT | lock, True,
+                                  X.GrabModeAsync, X.GrabModeAsync)
+                self.d.sync()
+                if len(errors) > before:
+                    # Another program has this key already.
+                    self.failed.append(name)
+                    continue
+                self.bindings[code] = action
+        self.d.set_error_handler(lambda err, req: None)
+        self.watch = GLib.io_add_watch(self.d.fileno(), GLib.IO_IN, self._ready)
+
+    def stop(self):
+        if self.d is None:
+            return
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = None
+        try:
+            root = self.d.screen().root
+            for code in self.bindings:
+                for lock in _LOCKS:
+                    root.ungrab_key(code, SUPER_ALT | lock)
+            self.d.close()
+        except error.XError:
+            pass
+        self.d = None
+        self.bindings = {}
+
+    def _ready(self, *args):
+        while self.d is not None and self.d.pending_events():
+            e = self.d.next_event()
+            if e.type not in (X.KeyPress, X.KeyRelease):
+                continue
+            action = self.bindings.get(e.detail)
+            if not action:
+                continue
+            self.last_activity = time.monotonic()
+            if e.type == X.KeyPress and (e.state & SUPER_ALT) == SUPER_ALT:
+                self.on_action(action)
+        return True

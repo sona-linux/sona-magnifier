@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sona-magnifier"
+version = "2026.12.21"
+description = "A screen magnifier for people with low vision, with lens and full screen views, color filters and reading highlighted text aloud"
+requires-python = ">=3.10"
+
+[project.scripts]
+sona-magnifier = "sona_magnifier.app:main"
+
+[tool.setuptools]
+packages = ["sona_magnifier"]

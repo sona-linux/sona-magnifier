@@ -1,0 +1,103 @@
+"""Sona Magnifier's settings: one JSON file in the person's config folder."""
+
+import json
+import os
+
+DEFAULTS = {
+    # The view
+    "mode": "fullscreen",          # "fullscreen" or "lens"
+    "zoom": 2.0,
+    "zoom_step": 0.5,
+    "lens_width": 600,
+    "lens_height": 340,
+    "tracking": "center",          # "center", "edge" or "proportional"
+    "smooth": True,
+    "show_pointer": True,
+    "pointer_size": 1.0,           # extra size on top of the zoom
+    "frame_rate": 30,
+    # Colors
+    "invert": False,
+    "color_scheme": "normal",
+    "contrast": 0,                 # 0 to 100
+    "brightness": 0,               # -50 to 50
+    # Following
+    "follow_mouse": True,
+    "follow_focus": True,
+    "follow_caret": True,
+    # Speech
+    "speak_changes": True,
+    "auto_speak_selection": False,
+    "speak_clipboard_fallback": True,
+    "speech_module": "",
+    "speech_voice": "",
+    "speech_rate": 0,
+    "speech_pitch": 0,
+    "speech_volume": 100,
+    # Start and keys
+    "hotkeys": True,
+    "on_at_start": True,
+    "start_at_login": False,
+}
+
+ZOOM_MIN = 1.0
+ZOOM_MAX = 32.0
+
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, "sona-magnifier")
+
+
+def settings_path():
+    return os.path.join(config_dir(), "settings.json")
+
+
+class Settings(dict):
+    """A dict of settings that knows how to load and save itself."""
+
+    def __init__(self):
+        super().__init__(DEFAULTS)
+        self.listeners = []
+        self.load()
+
+    def load(self):
+        try:
+            with open(settings_path(), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return
+        for key, value in saved.items():
+            if key in DEFAULTS and isinstance(value, type(DEFAULTS[key])) \
+                    or (key in DEFAULTS and isinstance(DEFAULTS[key], float)
+                        and isinstance(value, int)):
+                self[key] = value
+        self["zoom"] = clamp_zoom(float(self["zoom"]))
+
+    def save(self):
+        os.makedirs(config_dir(), exist_ok=True)
+        path = settings_path()
+        tmp = path + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(self), f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+
+    def set(self, key, value):
+        """Change a setting, save it, and tell everyone who listens."""
+        if self.get(key) == value:
+            return
+        self[key] = value
+        self.save()
+        for listener in list(self.listeners):
+            listener(key, value)
+
+
+def clamp_zoom(z):
+    return max(ZOOM_MIN, min(ZOOM_MAX, round(z, 2)))
+
+
+def zoom_words(z):
+    """How a zoom level is said: "2 times", "2.5 times"."""
+    text = ("%.2f" % z).rstrip("0").rstrip(".")
+    return "%s times" % text

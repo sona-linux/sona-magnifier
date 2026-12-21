@@ -1,0 +1,410 @@
+"""The magnified view: a full-screen window or a lens that follows the
+pointer. Both let every click and key go straight through to the windows
+below, so the person works with their programs as usual.
+"""
+
+import math
+import os
+import sys
+import time
+
+import cairo
+import numpy as np
+from gi.repository import Gdk, GLib, Gtk
+
+from . import filters
+from .capture import ScreenCapture
+
+# SONA_MAGNIFIER_DEBUG=1 prints how long reading the screen takes.
+DEBUG = bool(os.environ.get("SONA_MAGNIFIER_DEBUG"))
+
+
+def _click_through(widget):
+    """Clicks and the pointer pass through this window."""
+    gdk_win = widget.get_window()
+    if gdk_win is not None:
+        gdk_win.input_shape_combine_region(cairo.Region(), 0, 0)
+
+
+def _popup(name):
+    win = Gtk.Window(type=Gtk.WindowType.POPUP)
+    win.set_title(name)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.set_app_paintable(True)
+    win.set_decorated(False)
+    win.get_accessible().set_name(name)
+    win.connect("realize", _click_through)
+    win.connect("size-allocate", lambda w, a: _click_through(w))
+    return win
+
+
+class Toast:
+    """A big message at the top of the screen for a moment ("Zoom 3 times")."""
+
+    def __init__(self):
+        self.win = _popup("Sona Magnifier message")
+        self.label = Gtk.Label()
+        self.label.set_margin_start(28)
+        self.label.set_margin_end(28)
+        self.label.set_margin_top(14)
+        self.label.set_margin_bottom(14)
+        self.win.add(self.label)
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window { background: #000; border: 4px solid #ffd800; }"
+                           b" label { color: #ffd800; font-size: 30pt; font-weight: bold; }")
+        for w in (self.win, self.label):
+            w.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.timer = None
+
+    def xid(self):
+        gw = self.win.get_window()
+        return gw.get_xid() if gw is not None and self.win.get_visible() else None
+
+    def show(self, text):
+        self.label.set_text(text)
+        self.win.resize(1, 1)
+        self.win.show_all()
+        screen = Gdk.Screen.get_default()
+        w, _ = self.win.get_size()
+        self.win.move(max(0, (screen.get_width() - w) // 2), 40)
+        gw = self.win.get_window()
+        if gw is not None:
+            gw.raise_()
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(1800, self._hide)
+
+    def _hide(self):
+        self.timer = None
+        self.win.hide()
+        return False
+
+
+class Magnifier:
+    def __init__(self, settings):
+        self.s = settings
+        self.cap = None
+        self.win = None
+        self.area = None
+        self.toast = Toast()
+        self.active = False
+        self.timer = None
+        self.io_watch = None
+        self.filter = filters.from_settings(settings)
+        self.pointer_hidden = False
+        self.last_pointer = None
+        self.focus_point = None
+        self.focus_pending = False
+        self.poi = None                 # the point the view shows
+        self.edge_origin = None         # for "move at the edge" tracking
+        self.frame = None               # (surface, array, gx, gy, gw, gh)
+        self.geom = None                # (win_x, win_y, win_w, win_h, sx, sy, z)
+        self.cursor = None              # (surface, xhot, yhot, array)
+        self.last_raise = 0.0
+        self.force = True
+        self.error = None
+        settings.listeners.append(self._setting_changed)
+
+    # ----- turning on and off -----
+
+    def start(self):
+        if self.active:
+            return True
+        try:
+            self.cap = ScreenCapture()
+        except Exception as exc:
+            self.error = str(exc)
+            self.cap = None
+            return False
+        self.error = None
+        self.win = _popup("Sona Magnifier view")
+        self.area = Gtk.DrawingArea()
+        self.area.connect("draw", self._draw)
+        self.win.add(self.area)
+        self.active = True
+        self.force = True
+        self.frame = None
+        self.cursor = None
+        self.edge_origin = None
+        self.last_pointer = None
+        self.focus_pending = False
+        self.io_watch = GLib.io_add_watch(self.cap.fileno(), GLib.IO_IN, self._x_ready)
+        self._restart_timer()
+        self._tick()
+        return True
+
+    def stop(self):
+        if not self.active:
+            return
+        self.active = False
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        if self.io_watch:
+            GLib.source_remove(self.io_watch)
+            self.io_watch = None
+        self._set_pointer_hidden(False)
+        if self.win is not None:
+            self.win.destroy()
+            self.win = None
+            self.area = None
+        if self.cap is not None:
+            self.cap.close()
+            self.cap = None
+        self.frame = None
+
+    def _restart_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        fps = max(5, min(60, int(self.s["frame_rate"])))
+        self.timer = GLib.timeout_add(int(1000 / fps), self._tick)
+
+    def _setting_changed(self, key, value):
+        if key in ("invert", "color_scheme", "contrast", "brightness"):
+            self.filter = filters.from_settings(self.s)
+            self.force = True
+        elif key == "frame_rate" and self.active:
+            self._restart_timer()
+        elif key in ("mode", "zoom", "lens_width", "lens_height", "tracking",
+                     "smooth", "show_pointer", "pointer_size"):
+            self.edge_origin = None
+            self.force = True
+
+    # ----- following focus -----
+
+    def focus_moved(self, x, y, kind):
+        self.focus_point = (x, y)
+        self.focus_pending = True
+
+    # ----- the work done many times a second -----
+
+    def _x_ready(self, *args):
+        if self.cap is not None:
+            self.cap.pump()
+        return True
+
+    def _our_ids(self):
+        ids = set()
+        for w in (self.win, self.toast.win):
+            gw = w.get_window() if w is not None else None
+            if gw is not None:
+                ids.add(gw.get_xid())
+        return ids
+
+    def _shown_ids(self):
+        ids = set()
+        if self.win is not None and self.win.get_visible():
+            ids.add(self.win.get_window().get_xid())
+        t = self.toast.xid()
+        if t:
+            ids.add(t)
+        return ids
+
+    def _tick(self):
+        if not self.active or self.cap is None:
+            return False
+        cap = self.cap
+        cap.exclude = self._our_ids()
+        try:
+            cap.pump()
+            p = cap.pointer()
+        except Exception as exc:          # the X connection broke
+            self.error = str(exc)
+            GLib.idle_add(self.stop)
+            return False
+        s = self.s
+        moved = p != self.last_pointer
+        if moved:
+            self.last_pointer = p
+            if s["follow_mouse"] or self.poi is None:
+                self.poi = p
+                self.focus_pending = False
+        if self.focus_pending and self.focus_point is not None:
+            self.poi = self.focus_point
+            self.focus_pending = False
+            moved = True
+        if self.poi is None:
+            self.poi = p
+
+        z = float(s["zoom"])
+        full = s["mode"] != "lens"
+        if full and z <= 1.0 and self.filter.is_identity:
+            # Nothing to magnify or recolor: stay out of the way.
+            if self.win.get_visible():
+                self.win.hide()
+            self._set_pointer_hidden(False)
+            self.force = True
+            return True
+
+        geom = self._geometry(z, full)
+        wx, wy, ww, wh, sx, sy, _ = geom
+        gx, gy = int(math.floor(sx)), int(math.floor(sy))
+        gw = int(math.ceil(sx + ww / z)) - gx + 1
+        gh = int(math.ceil(sy + wh / z)) - gy + 1
+
+        if not self.win.get_visible():
+            self.win.move(wx, wy)
+            self.win.resize(ww, wh)
+            self.win.show_all()
+            self.force = True
+        elif self.geom is None or self.geom[:4] != geom[:4]:
+            self.win.move(wx, wy)
+            self.win.resize(ww, wh)
+
+        regrab = (self.force or cap.dirty or self.frame is None
+                  or self.frame[2:] != (gx, gy, gw, gh))
+        if regrab:
+            t0 = time.monotonic()
+            cap.dirty = False
+            img = cap.grab(gx, gy, gw, gh, exclude=cap.exclude)
+            self.filter.apply(img)
+            surf = cairo.ImageSurface.create_for_data(
+                memoryview(img), cairo.FORMAT_RGB24, gw, gh, gw * 4)
+            self.frame = (surf, img, gx, gy, gw, gh)
+            if DEBUG:
+                self._debug_time(time.monotonic() - t0, gw, gh)
+        if cap.cursor_dirty and s["show_pointer"]:
+            self._load_cursor()
+
+        inside = wx <= p[0] < wx + ww and wy <= p[1] < wy + wh
+        self._set_pointer_hidden(inside)
+        self._keep_on_top()
+
+        if regrab or moved or self.force or self.geom != geom:
+            self.geom = geom
+            self.area.queue_draw()
+        self.force = False
+        return True
+
+    def _debug_time(self, seconds, w, h):
+        stats = getattr(self, "_stats", None) or [0, 0.0, time.monotonic()]
+        stats[0] += 1
+        stats[1] += seconds
+        if time.monotonic() - stats[2] >= 5:
+            print("sona-magnifier: %d pictures of %dx%d, %.1f ms each" % (
+                stats[0], w, h, 1000 * stats[1] / stats[0]), file=sys.stderr, flush=True)
+            stats = [0, 0.0, time.monotonic()]
+        self._stats = stats
+
+    def _geometry(self, z, full):
+        cap = self.cap
+        W, H = cap.width, cap.height
+        px, py = self.poi
+        if full:
+            ww, wh = W, H
+            wx = wy = 0
+            vw, vh = W / z, H / z
+            mode = self.s["tracking"]
+            if mode == "proportional":
+                sx, sy = px - px / z, py - py / z
+            elif mode == "edge":
+                if self.edge_origin is None:
+                    self.edge_origin = (px - vw / 2, py - vh / 2)
+                ox, oy = self.edge_origin
+                mx, my = vw * 0.12, vh * 0.12
+                if px < ox + mx:
+                    ox = px - mx
+                elif px > ox + vw - mx:
+                    ox = px - vw + mx
+                if py < oy + my:
+                    oy = py - my
+                elif py > oy + vh - my:
+                    oy = py - vh + my
+                sx, sy = ox, oy
+            else:
+                sx, sy = px - vw / 2, py - vh / 2
+            sx = min(max(0.0, sx), W - vw)
+            sy = min(max(0.0, sy), H - vh)
+            if mode == "edge":
+                self.edge_origin = (sx, sy)
+        else:
+            ww = int(min(max(80, self.s["lens_width"]), W))
+            wh = int(min(max(60, self.s["lens_height"]), H))
+            wx = int(min(max(0, px - ww // 2), W - ww))
+            wy = int(min(max(0, py - wh // 2), H - wh))
+            # The point under the pointer stays exactly where it is.
+            sx = px - (px - wx) / z
+            sy = py - (py - wy) / z
+        return (wx, wy, ww, wh, sx, sy, z)
+
+    def _load_cursor(self):
+        c = self.cap.cursor()
+        if c is None:
+            self.cursor = None
+            return
+        w, h, xhot, yhot, pixels = c
+        arr = np.ascontiguousarray(pixels.astype(np.uint32))
+        surf = cairo.ImageSurface.create_for_data(
+            memoryview(arr.view(np.uint8)), cairo.FORMAT_ARGB32, w, h, w * 4)
+        self.cursor = (surf, xhot, yhot, arr)
+
+    def _set_pointer_hidden(self, hidden):
+        hidden = bool(hidden and self.s["show_pointer"] and self.active
+                      and self.win is not None and self.win.get_visible())
+        if hidden == self.pointer_hidden or self.cap is None:
+            return
+        try:
+            if hidden:
+                self.cap.hide_pointer()
+            else:
+                self.cap.show_pointer()
+            self.pointer_hidden = hidden
+        except Exception:
+            pass
+
+    def _keep_on_top(self):
+        """Stay above other windows (a menu that opens must be magnified, not
+        cover the view), but never fight a screen lock for the top."""
+        now = time.monotonic()
+        if now - self.last_raise < 0.25:
+            return
+        ids = self._shown_ids()
+        if not ids or self.cap.is_on_top(ids):
+            return
+        top = self.cap.top_window(exclude=ids)
+        info = self.cap.windows.get(top)
+        if info is not None and info.override and self.cap.covers_screen(top):
+            return
+        self.last_raise = now
+        self.win.get_window().raise_()
+        t = self.toast.win.get_window()
+        if t is not None and self.toast.win.get_visible():
+            t.raise_()
+
+    # ----- drawing -----
+
+    def _draw(self, widget, cr):
+        cr.set_source_rgb(0, 0, 0)
+        cr.paint()
+        if self.frame is None or self.geom is None:
+            return False
+        wx, wy, ww, wh, sx, sy, z = self.geom
+        surf, _, gx, gy, _, _ = self.frame
+        cr.save()
+        cr.scale(z, z)
+        cr.translate(-sx, -sy)
+        cr.set_source_surface(surf, gx, gy)
+        pattern = cr.get_source()
+        pattern.set_filter(cairo.FILTER_GOOD if self.s["smooth"] else cairo.FILTER_NEAREST)
+        cr.paint()
+        if self.s["show_pointer"] and self.cursor is not None and self.last_pointer:
+            csurf, xhot, yhot, _ = self.cursor
+            k = max(1.0, float(self.s["pointer_size"]))
+            px, py = self.last_pointer
+            cr.translate(px, py)
+            cr.scale(k, k)
+            cr.set_source_surface(csurf, -xhot, -yhot)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+            cr.paint()
+        cr.restore()
+        if self.s["mode"] == "lens":
+            cr.set_line_width(6)
+            cr.set_source_rgb(1.0, 0.85, 0.0)
+            cr.rectangle(3, 3, ww - 6, wh - 6)
+            cr.stroke()
+            cr.set_line_width(2)
+            cr.set_source_rgb(0, 0, 0)
+            cr.rectangle(7, 7, ww - 14, wh - 14)
+            cr.stroke()
+        return False

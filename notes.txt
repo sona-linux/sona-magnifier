@@ -1,0 +1,238 @@
+Sona Magnifier: request to make it a standard part of Sona
+Date: 2026-12-21
+
+THE NEED
+
+A Sona user with low vision needed a screen magnifier. Sona had none.
+The user asked for:
+
+- Magnification the person can set for their own needs (up to at least
+  14 times).
+- A choice of full screen or a lens.
+- High contrast and color inversion (black on white and other color
+  schemes that are easier on the eyes).
+- Reading highlighted text aloud with Speech Dispatcher's voices,
+  separate from the screen reader.
+- A program that stands alone, works with or without a screen reader,
+  and is called Sona Magnifier.
+
+WHAT WAS BUILT
+
+A Python and GTK 3 program in ~/Projects/sona-magnifier, built with Nix.
+It is a separate program with its own flake and package.nix, as AGENTS.md
+asks of new programs.
+
+What it does:
+- Full screen view, or a lens that follows the pointer. Super+Alt+V
+  switches between them.
+- Zoom from 1 to 32 times. The zoom step is 0.25, 0.5, 1 or 2. The zoom
+  level is remembered.
+- Following the mouse, the keyboard focus, and the text cursor (through
+  AT-SPI). Each can be turned off. Full screen tracking can keep the
+  pointer in the middle, move the view at the edge, or move it in
+  proportion.
+- Colors: invert, and the schemes grayscale, black on white, white on
+  black, yellow on black, black on yellow, yellow on blue, white on blue
+  and green on black. Contrast and brightness can be set too. In full
+  screen at zoom 1, the colors change the whole screen without
+  magnifying it.
+- Reading aloud through Speech Dispatcher (python speechd), with its own
+  engine, voice, rate, pitch and volume. Super+Alt+S reads the PRIMARY
+  selection (highlighted text) and stops when pressed again. It can
+  read text as soon as it is highlighted, and can read the clipboard
+  when nothing is highlighted. These are settings.
+- Every change is shown in big yellow letters and said aloud. Saying it
+  aloud is a setting.
+- A settings window with five pages and 15 point text. Every control has
+  a name a screen reader reads, and an Alt+letter key.
+- "Start when I log in" writes ~/.config/autostart/sona-magnifier.desktop.
+- Command line actions: --on, --off, --toggle, --zoom-in, --zoom-out,
+  --view, --invert, --next-colors, --speak, --stop-speaking,
+  --lens-bigger, --lens-smaller, --settings, --quit, --background. It
+  runs as one copy only (GtkApplication, id org.sonalinux.Magnifier), so
+  a second command goes to the running copy.
+
+KEYS
+
+All of them are Super+Alt + a key: M (on or off), Equals or Plus (zoom
+in), Minus (zoom out), V (full screen or lens), I (invert), C (next
+color scheme), S (read the highlighted text), the Right and Left Bracket
+(lens bigger or smaller), and O (settings).
+
+Checked before choosing them: sona-desktop.nix (the sxhkd keys and
+Marco's keys) uses no Super+Alt keys. Linda's gestures with the Windows
+key are only windows+b, d, e, i and tab, all without Alt. Num Lock and
+Caps Lock do not stop the keys. If another program already has a key,
+the Keys page of the settings window says so.
+
+Not yet checked: checks/desktop-keys-test.py, and typing the keys with
+Linda running in the VM test (see TO DO below).
+
+HOW IT WORKS
+
+The hard part of a magnifier on X11 is reading the screen without
+reading the magnifier itself (a lens over the pointer would otherwise
+magnify itself again and again). This is how the program does it:
+
+- capture.py redirects every top-level window with the Composite
+  extension, in automatic mode, so the X server still draws the screen
+  as usual. This works next to Marco's own compositor, whether it is on
+  or off. The redirect ends when the program quits.
+- It keeps the list and stacking order of the windows from X events, as
+  a compositing window manager does (Create, Destroy, Map, Unmap,
+  Configure, Reparent, Circulate). It reads only the part of each window
+  it needs, through composite_name_window_pixmap and get_image, and
+  stacks them itself, with alpha for 32-bit windows. Its own windows are
+  left out. It starts from the top-most solid window that covers the
+  area, so a maximized window costs one read.
+- Damage events say when a window has drawn something, so nothing is
+  read again while the screen does not change.
+- The view windows are GTK popup (override-redirect) windows with an
+  empty input shape, so every click and key goes through to the programs
+  below. They raise themselves above new menus at most 4 times a
+  second. They never fight a window that covers the whole screen (a
+  screen lock) for the top.
+- The real pointer is hidden with XFixes while it is inside the view,
+  and drawn magnified from XFixes' pointer picture instead. The X server
+  shows it again on its own if the program ends or crashes.
+- filters.py does the colors with numpy lookup tables. A plain invert is
+  one XOR. The other filters use a 16-bit pair table, or a brightness
+  value turned into a whole 32-bit pixel.
+- hotkeys.py grabs the keys with python-xlib on a separate connection.
+- tracking.py listens on AT-SPI for focus and text cursor events. It
+  only listens and changes nothing. Pressing a magnifier key takes the
+  keyboard for a moment, and the program that had it then says "focused"
+  again. Those reports are ignored (the same object twice, or within 0.6
+  seconds of a magnifier key), or the view would jump on every key.
+- speech.py uses python speechd (speechd-minimal, as Orca does). With
+  SONA_MAGNIFIER_SPEECH_LOG=FILE it writes what it would say to FILE and
+  never connects to Speech Dispatcher (for tests).
+
+Files:
+  flake.nix, package.nix   the build; package.nix fits sonaApps as is
+  pyproject.toml
+  sona_magnifier/app.py      the program, actions, reading aloud
+  sona_magnifier/view.py     full screen and lens, drawing, messages
+  sona_magnifier/capture.py  reading the screen (Composite, Damage, XFixes)
+  sona_magnifier/filters.py  invert and color schemes
+  sona_magnifier/hotkeys.py  the Super+Alt keys
+  sona_magnifier/tracking.py following focus and text cursor (AT-SPI)
+  sona_magnifier/speech.py   Speech Dispatcher
+  sona_magnifier/window.py   the settings window
+  sona_magnifier/settings.py ~/.config/sona-magnifier/settings.json
+  data/sona-magnifier.desktop  menu entry (Utility;Accessibility)
+  tests/                     see below
+  README.txt                 for users
+
+Dependencies: python3 with pygobject3, pycairo, python-xlib and numpy;
+speechd-minimal; gtk3; at-spi2-core; gobject-introspection and
+wrapGAppsHook3. The flake is locked to the same nixpkgs as Sona
+(278fc0985ac9e8660f513971a9192699f0b63dd1), so nothing new is
+downloaded.
+
+HOW IT WAS TESTED
+
+All the testing was done on a private, hidden display, never on the
+real screen, following ai-rules/on-a-sona-computer.md and LESSONS.md
+section 4.
+
+- nix build runs tests/test_filters.py: 8 tests of the colors. All
+  pass.
+- pyflakes on sona_magnifier and tests: clean.
+- tests/run-private-display-test.sh does the following:
+  - It starts Xvfb :87, Marco and a test page of known colors (a
+    private HOME, XDG_RUNTIME_DIR and config in /tmp/smt, a private
+    dbus-run-session and accessibility bus, and stand-ins first on PATH
+    for spd-say, speech-dispatcher, pactl, systemctl, sudo, linda,
+    sona-reader and others). It checks that each stand-in is found
+    first and stops if not.
+  - tests/drive.py presses the real keys with xdotool on :87 and
+    checks pixels on the hidden screen. 42 checks, all pass: full screen
+    zoom, invert, every color scheme, zoom in and out, the lens (it
+    shows the right place, has its border, and leaves the rest of the
+    screen alone), the lens size keys, reading highlighted text and
+    stopping, following the keyboard focus, the command line, the
+    settings window opening, every control in it having a name on the
+    accessibility bus, turning off, and quitting.
+  - Pictures of the hidden screen are saved in /tmp/smt/shots. They
+    were looked at.
+- Speed at 1920x1080 (SMT_DRIVER=bench.py SMT_SCREEN=1920x1080x24):
+  reading the screen takes about 4 ms at zoom 2 and 1 ms at zoom 4. A
+  whole screen at zoom 1 takes about 12 ms with or without invert, and
+  about 27 ms with a color scheme. SONA_MAGNIFIER_DEBUG=1 prints these
+  timings while it runs.
+- Nothing from the test was left running.
+
+On the real computer: the user started it from Sona with Linda running.
+Linda kept running. The user used it, switched to the lens, and found it
+good. They had not yet tried the real voices or every key on the real
+desktop when this was written.
+
+Not tested: other screen sizes, two or more monitors (it uses the whole
+X screen as one), HiDPI scaling, MATE and other desktops, Arch, and the
+real voices recorded and turned into text.
+
+KNOWN LIMITS
+
+- X11 only. It does not work on Wayland (it says so and stops).
+- Windows with a non-rectangular shape are drawn as rectangles.
+- With two or more monitors, full screen covers the whole X screen, not
+  only the monitor the pointer is on.
+- Reading aloud and Linda can talk at the same time, because they are
+  separate on purpose. The announcements of changes can be turned off.
+- It is pure Python: at zoom 1 with a color scheme on a big screen it
+  manages about 30 updates a second, not 60.
+
+TO MAKE IT A STANDARD PART OF SONA
+
+Following AGENTS.md:
+
+1. Put the project in a repository of its own, for example
+   github.com/chasecichorz/sona-magnifier, as for the other programs.
+   It is in a local git repository now and has not been pushed.
+2. In Sona's flake.nix, add an input with flake = false, as for
+   sona-jukebox:
+     sona-magnifier.url = "github:chasecichorz/sona-magnifier";
+     sona-magnifier.flake = false;
+   Add "sona-magnifier" to sonaApps, and copy it into sonaTestRoot if
+   its checks should run there.
+3. In sona.nix, as for sona-jukebox-app:
+     sona-magnifier-app = pkgs.callPackage "${sonaApps.sona-magnifier}/package.nix" { };
+   Add it to the programs, behind a switch such as have "magnifier" in
+   sona.programs, so it can be offered in Sona Manager and turned off.
+4. Keys: add the Super+Alt keys to checks/desktop-keys-test.py, and
+   type them with Linda running in the VM test (sona-desktop-keys-test),
+   as AGENTS.md asks for new keys. Another way: put the keys in
+   sona-desktop.nix's sxhkd list, calling "sona-magnifier --zoom-in"
+   and so on, and turn off the program's own key grabs by default on the
+   Sona desktop (the "Use Sona Magnifier's keys" setting).
+5. Offer it, do not force it: it should be off until the person turns
+   it on (Sona Manager, or the first-login questions). "Start when I
+   log in" is the person's own setting.
+6. Add an entry to WHATS-NEW.txt under the day's heading, saying what it
+   is and how to turn it off (Super+Alt+M, and the setting in Sona
+   Manager). Add the keys to README.txt.
+7. Before calling it done, run the checks in AGENTS.md ("Before you
+   call something done"). Also record the reading aloud in the VM test
+   and turn it into text with whisper, since speech is part of the
+   change.
+
+To try or update it on one computer without changing Sona:
+  cd ~/Projects/sona-magnifier
+  nix build
+  nix profile add .#default        (first time)
+  nix profile upgrade sona-magnifier   (after changes)
+  nix profile remove sona-magnifier    (to take it away)
+
+HOW IT WAS CREATED
+
+It was written in one session with Claude Code (Claude Opus 5.5), at the
+request of the user. Before writing any code, Claude read Sona's
+AGENTS.md, LESSONS.md, sona-desktop.nix and Linda's gestures. The bugs
+found by the private display test were fixed before it was installed:
+
+- The view jumped to the keyboard focus whenever a magnifier key was
+  pressed (see HOW IT WORKS).
+- Spin buttons had no accessible names.
+- Inverting the whole screen was too slow (41 ms), and was made faster
+  (12 ms).

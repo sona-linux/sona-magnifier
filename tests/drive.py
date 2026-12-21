@@ -1,0 +1,271 @@
+"""Drives Sona Magnifier on a private Xvfb display and checks the screen.
+
+Run only by tests/inner.sh, inside the private session it sets up.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import cairo
+import numpy as np
+from Xlib import X, display
+
+T = os.environ["SMT"]
+SPEECH_LOG = os.environ["SONA_MAGNIFIER_SPEECH_LOG"]
+SETTINGS = os.path.join(os.environ["XDG_CONFIG_HOME"], "sona-magnifier", "settings.json")
+FIXTURE_PID = int(os.environ["FIXTURE_PID"])
+
+d = display.Display()
+root = d.screen().root
+results = []
+
+RED, WHITE, BLUE, GREEN = (255, 0, 0), (255, 255, 255), (0, 0, 255), (0, 255, 0)
+CYAN, YELLOW_BORDER = (0, 255, 255), (255, 217, 0)
+
+
+def px(x, y):
+    data = root.get_image(x, y, 1, 1, X.ZPixmap, 0xffffffff).data
+    return (data[2], data[1], data[0])
+
+
+def near(a, b, tol=40):
+    return all(abs(int(i) - int(j)) <= tol for i, j in zip(a, b))
+
+
+def shot(name):
+    geo = root.get_geometry()
+    w, h = geo.width, geo.height
+    data = root.get_image(0, 0, w, h, X.ZPixmap, 0xffffffff).data
+    arr = np.frombuffer(data, np.uint8).reshape(h, w, 4).copy()
+    arr[..., 3] = 255
+    surf = cairo.ImageSurface.create_for_data(memoryview(arr), cairo.FORMAT_RGB24, w, h, w * 4)
+    surf.write_to_png(os.path.join(T, "shots", name + ".png"))
+
+
+def wait_for(cond, timeout=6.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if cond():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def check(name, ok, detail=""):
+    results.append((name, ok))
+    print(("PASS " if ok else "FAIL ") + name + (" (%s)" % detail if detail and not ok else ""),
+          flush=True)
+
+
+def expect_px(name, x, y, color, timeout=6.0, tol=40):
+    ok = wait_for(lambda: near(px(x, y), color, tol), timeout)
+    check(name, ok, "pixel %d,%d is %s, wanted %s" % (x, y, px(x, y), color))
+    return ok
+
+
+def key(combo):
+    subprocess.run(["xdotool", "key", "--clearmodifiers", combo], check=True)
+    time.sleep(0.15)
+
+
+def mouse(x, y):
+    subprocess.run(["xdotool", "mousemove", str(x), str(y)], check=True)
+    time.sleep(0.15)
+
+
+def mag(*args):
+    return subprocess.Popen(["sona-magnifier", *args], stderr=open(os.path.join(T, "mag.err"), "a"))
+
+
+def spoken():
+    try:
+        with open(SPEECH_LOG, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def expect_spoken(name, text, timeout=4.0):
+    ok = wait_for(lambda: text in spoken(), timeout)
+    check(name, ok, "speech log: %r" % spoken()[-300:])
+
+
+def setting(key_):
+    with open(SETTINGS, encoding="utf-8") as f:
+        return json.load(f).get(key_)
+
+
+# ----- before the magnifier -----
+mouse(150, 150)
+expect_px("test page shows red at 150,150", 150, 150, RED, timeout=10)
+check("test page is white at 300,300", near(px(250, 250), WHITE))
+shot("0-plain")
+
+# ----- full screen, zoom 2, pointer kept in the middle -----
+main = mag("--background")
+expect_px("full screen zoom 2: page's 125,125 (red) shows at 250,250", 250, 250, RED, timeout=10)
+check("full screen zoom 2: 150,150 now shows the page's 75,75 (white)",
+      near(px(150, 150), WHITE))
+shot("1-fullscreen-zoom2")
+
+key("super+alt+i")
+expect_px("Super+Alt+I inverts: red shows as cyan", 250, 250, CYAN)
+expect_spoken("inverting is said aloud", "message: Inverted colors on")
+shot("2-inverted")
+key("super+alt+i")
+expect_px("Super+Alt+I again: back to red", 250, 250, RED)
+
+key("super+alt+c")
+ok = wait_for(lambda: (lambda c: c[0] == c[1] == c[2] and c[0] < 120)(px(250, 250)))
+check("Super+Alt+C: grayscale turns red into dark gray", ok, str(px(250, 250)))
+expect_spoken("the color scheme is said aloud", "message: Grayscale")
+key("super+alt+c")   # black on white, high contrast
+key("super+alt+c")   # white on black
+expect_spoken("white on black is said", "White on black")
+ok = wait_for(lambda: near(px(250, 250), WHITE) and near(px(150, 150), (0, 0, 0)))
+check("white on black: red square (dark) is white, page is black", ok,
+      "%s %s" % (px(250, 250), px(150, 150)))
+shot("3-white-on-black")
+key("super+alt+c")   # yellow on black
+key("super+alt+c")   # black on yellow
+key("super+alt+c")   # yellow on blue
+expect_spoken("yellow on blue is said", "Yellow on blue")
+ok = wait_for(lambda: near(px(250, 250), (255, 255, 0)) and near(px(150, 150), (0, 0, 140)))
+check("yellow on blue: red square yellow, page dark blue", ok,
+      "%s %s" % (px(250, 250), px(150, 150)))
+shot("4-yellow-on-blue")
+key("super+alt+c")   # white on blue
+key("super+alt+c")   # green on black
+key("super+alt+c")   # normal
+expect_px("after every scheme: back to normal colors", 250, 250, RED)
+check("color scheme saved as normal", setting("color_scheme") == "normal")
+
+key("super+alt+equal")
+expect_spoken("zoom in is said", "message: Zoom 2.5 times")
+check("zoom 2.5 saved", wait_for(lambda: setting("zoom") == 2.5))
+shot("4b-zoom-2.5")
+expect_px("zoom 2.5: page's 120,180 (red) shows at 300,450", 300, 450, RED)
+key("super+alt+minus")
+expect_spoken("zoom out is said", "message: Zoom 2 times")
+expect_px("zoom 2 again: 450,450 shows the page's 225,225 (white)", 450, 450, WHITE)
+
+# ----- the lens -----
+key("super+alt+v")
+expect_spoken("switching to the lens is said", "message: Lens")
+mouse(650, 450)
+expect_px("lens: page's 690,450 (blue) shows at 730,450", 730, 450, BLUE)
+expect_px("lens: page's 650,480 (blue) shows at 650,510", 650, 510, BLUE)
+expect_px("lens: outside the lens the screen is unchanged (red at 150,150)", 150, 150, RED)
+expect_px("lens: yellow border on its left edge", 353, 450, YELLOW_BORDER)
+shot("5-lens")
+mouse(150, 150)
+expect_px("lens at the corner: page's 190,190 (red) shows at 230,230", 230, 230, RED)
+shot("6-lens-corner")
+key("super+alt+bracketright")
+check("Super+Alt+] makes the lens bigger", wait_for(lambda: setting("lens_width") == 720),
+      str(setting("lens_width")))
+key("super+alt+bracketleft")
+check("Super+Alt+[ makes it smaller again", wait_for(lambda: setting("lens_width") == 600),
+      str(setting("lens_width")))
+key("super+alt+v")
+expect_spoken("back to full screen is said", "message: Full screen")
+expect_px("full screen again", 250, 250, RED)
+
+# ----- reading highlighted text -----
+os.kill(FIXTURE_PID, signal.SIGUSR2)
+time.sleep(0.5)
+key("super+alt+s")
+expect_spoken("Super+Alt+S reads the highlighted text", "text: Hello from the test")
+key("super+alt+s")
+expect_spoken("Super+Alt+S again stops reading", "stop")
+
+# ----- following the keyboard focus -----
+for _ in range(4):
+    mag("--zoom-in").wait(timeout=10)
+check("zoom 4 from the command line", wait_for(lambda: setting("zoom") == 4.0),
+      str(setting("zoom")))
+mouse(5, 5)
+expect_px("zoom 4, pointer at the top left: the page's 175,120 (red) is at 700,480",
+          700, 480, RED)
+expect_px("zoom 4, pointer at the top left: the page's 300,175 (white) is at 1200,700",
+          1200, 700, WHITE)
+os.kill(FIXTURE_PID, signal.SIGUSR1)
+expect_px("the view follows the keyboard focus to the green button", 640, 480, GREEN,
+          timeout=8)
+shot("7-focus-followed")
+
+# ----- the settings window -----
+mag("--off").wait(timeout=10)
+expect_px("--off: the screen is plain again", 150, 150, RED)
+mag("--settings").wait(timeout=10)
+found = wait_for(lambda: subprocess.run(
+    ["xdotool", "search", "--name", "^Sona Magnifier$"],
+    capture_output=True).returncode == 0, 8)
+check("the settings window opens", found)
+time.sleep(1.0)
+shot("8-settings")
+
+
+def settings_controls():
+    """Every control in the settings window, as a screen reader sees it."""
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    Atspi.init()
+    wanted = {"check box", "combo box", "spin button", "slider", "push button",
+              "page tab", "text", "toggle button"}
+    found = []
+
+    def walk(acc, depth=0):
+        if depth > 30:
+            return
+        role = acc.get_role_name()
+        if role in wanted and acc.get_state_set().contains(Atspi.StateType.SHOWING) \
+                or role == "page tab":
+            found.append((role, acc.get_name()))
+        for i in range(acc.get_child_count()):
+            child = acc.get_child_at_index(i)
+            if child is not None:
+                walk(child, depth + 1)
+
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        for j in range(app.get_child_count()):
+            frame = app.get_child_at_index(j)
+            if frame is not None and frame.get_name() == "Sona Magnifier":
+                walk(frame)
+    return found
+
+
+controls = settings_controls()
+for role, name in controls:
+    print("   %s: %r" % (role, name))
+unnamed = [c for c in controls if not c[1] and c[0] != "text"]
+check("the settings window has controls a screen reader can find", len(controls) > 15,
+      str(len(controls)))
+check("every control in the settings window has a name", not unnamed, str(unnamed))
+mag("--on").wait(timeout=10)
+time.sleep(1.0)
+shot("9-settings-magnified")
+
+# ----- quitting -----
+mag("--quit").wait(timeout=10)
+try:
+    main.wait(timeout=8)
+    check("--quit ends the program", True)
+except subprocess.TimeoutExpired:
+    main.kill()
+    check("--quit ends the program", False)
+expect_px("after quitting, the screen is plain", 150, 150, RED)
+
+failed = [n for n, ok in results if not ok]
+print("\n%d checks, %d failed" % (len(results), len(failed)))
+sys.exit(1 if failed else 0)

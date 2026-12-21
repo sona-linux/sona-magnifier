@@ -1,0 +1,82 @@
+Sona Magnifier
+
+A screen magnifier for people with low vision. It works on its own,
+with or without a screen reader. It can also read highlighted text aloud
+with the voices of Speech Dispatcher.
+
+WHAT IT DOES
+
+- Full screen: the whole screen is magnified, and follows the pointer.
+- Lens: a magnifying glass that moves with the pointer. Everything
+  outside it stays as it is.
+- Zoom from 1 to 32 times, in steps you choose (0.25, 0.5, 1 or 2).
+- Colors: invert colors, grayscale, and high contrast schemes: black on
+  white, white on black, yellow on black, black on yellow, yellow on
+  blue, white on blue, green on black. Contrast and brightness can be
+  changed too. In full screen at zoom 1, the colors change the whole
+  screen without magnifying it.
+- Following: the view follows the mouse pointer, the keyboard focus, and
+  the text cursor while you type. Each can be turned off.
+- Reading aloud: reads the highlighted text with the voice, speed, pitch
+  and volume you choose. It can read text as soon as you highlight it.
+  If nothing is highlighted, it can read the text you copied instead.
+- Clicks and typing go straight through the magnifier to your programs.
+
+KEYS
+
+All the keys are Super (the Windows key) + Alt + another key. Sona's
+desktop, Linda and Orca do not use these.
+
+  Super+Alt+M    turn the magnifier on or off
+  Super+Alt+Plus (the Equals key)   zoom in
+  Super+Alt+Minus                   zoom out
+  Super+Alt+V    switch between full screen and lens
+  Super+Alt+I    invert colors on or off
+  Super+Alt+C    next color scheme
+  Super+Alt+S    read the highlighted text aloud; press again to stop
+  Super+Alt+Right Bracket   make the lens bigger
+  Super+Alt+Left Bracket    make the lens smaller
+  Super+Alt+O    open the settings window
+
+Each change is shown in big yellow letters at the top of the screen, and
+said aloud. To stop it being said, turn off "Say magnifier changes
+aloud" on the Reading aloud page of the settings.
+
+The same actions work from a terminal, for example:
+
+  sona-magnifier --zoom-in
+  sona-magnifier --off
+  sona-magnifier --quit
+
+"sona-magnifier --help" lists them all.
+
+THE SETTINGS WINDOW
+
+Open it from the menu (Sona Magnifier), with Super+Alt+O, or with
+"sona-magnifier". It has five pages: Zoom and view, Colors, Following,
+Reading aloud, and Keys and start. Control+Tab moves between the pages.
+Every control has an underlined letter: Alt and that letter goes to it.
+Closing the window leaves the magnifier and its keys working. "Quit Sona
+Magnifier" ends it.
+
+On the Keys and start page, "Start Sona Magnifier when I log in" starts
+it by itself at every log in.
+
+The settings are kept in ~/.config/sona-magnifier/settings.json.
+
+HOW IT WORKS
+
+The magnifier asks the X server for a picture of each window (the
+Composite extension), and puts them together itself, leaving out its own
+windows. That is why the lens never magnifies itself. It needs an X11
+desktop, such as Sona's own desktop or MATE. It does not work on Wayland.
+
+BUILDING AND TESTING
+
+  nix build                  builds it; the color filter tests run too
+  tests/run-private-display-test.sh
+
+The second one tests the whole magnifier on a private, hidden display
+(Xvfb), with its own folders, its own message bus, and stand-ins for
+anything that could speak. It never touches the real screen, sound or
+screen reader. Pictures of the hidden screen are saved in /tmp/smt/shots.
