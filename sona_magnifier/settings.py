@@ -13,7 +13,11 @@ DEFAULTS = {
     "tracking": "center",          # "center", "edge" or "proportional"
     "smooth": True,
     "show_pointer": True,
-    "pointer_size": 1.0,           # extra size on top of the zoom
+    "pointer_size": 1.0,           # 1 is the normal size; also on top of the zoom
+    "pointer_style": "system",     # see pointer.STYLES
+    "pointer_color": "yellow",     # for the "one color" style
+    "pointer_outline_color": "black",
+    "pointer_outline_width": 3,    # pixels at size 1
     "frame_rate": 30,
     # Colors
     "invert": False,

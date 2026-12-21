@@ -20,6 +20,13 @@ WHAT IT DOES
 - Reading aloud: reads the highlighted text with the voice, speed, pitch
   and volume you choose. It can read text as soon as you highlight it.
   If nothing is highlighted, it can read the text you copied instead.
+- Pointer styles, with the magnifier on or off: a bigger pointer (up to
+  8 times), a pointer with an outline, a pointer in one color with an
+  outline, a pointer that is the opposite of the background (black on
+  light places, white on dark ones), and an inverting pointer that shows
+  the opposite colors of whatever is under it, such as text. You choose
+  the colors and the outline thickness. The pointer keeps the shape the
+  program gives it: the arrow, the text cursor, the hand on a link.
 - Clicks and typing go straight through the magnifier to your programs.
 
 KEYS
@@ -36,6 +43,9 @@ desktop, Linda and Orca do not use these.
   Super+Alt+S    read the highlighted text aloud; press again to stop
   Super+Alt+Right Bracket   make the lens bigger
   Super+Alt+Left Bracket    make the lens smaller
+  Super+Alt+P    next pointer style
+  Super+Alt+Period   make the pointer bigger
+  Super+Alt+Comma    make the pointer smaller
   Super+Alt+O    open the settings window
 
 Each change is shown in big yellow letters at the top of the screen, and
@@ -53,14 +63,21 @@ The same actions work from a terminal, for example:
 THE SETTINGS WINDOW
 
 Open it from the menu (Sona Magnifier), with Super+Alt+O, or with
-"sona-magnifier". It has five pages: Zoom and view, Colors, Following,
-Reading aloud, and Keys and start. Control+Tab moves between the pages.
+"sona-magnifier". It has six pages: Zoom and view, Colors, Pointer,
+Following, Reading aloud, and Keys and start. Control+Tab moves between
+the pages.
 Every control has an underlined letter: Alt and that letter goes to it.
 Closing the window leaves the magnifier and its keys working. "Quit Sona
 Magnifier" ends it.
 
-On the Keys and start page, "Start Sona Magnifier when I log in" starts
+On the Keys and start page, "Start the magnifier when I log in" starts
 it by itself at every log in.
+
+Your pointer works with the magnifier on or off. When you choose a
+pointer other than the normal one, Sona Magnifier also starts at log in
+to draw it, even if the magnifier itself is not set to start. Choose
+the Normal pointer at size 1 to stop that. "Quit Sona Magnifier" puts
+the normal pointer back until the next log in.
 
 The settings are kept in ~/.config/sona-magnifier/settings.json.
 
@@ -68,7 +85,10 @@ HOW IT WORKS
 
 The magnifier asks the X server for a picture of each window (the
 Composite extension), and puts them together itself, leaving out its own
-windows. That is why the lens never magnifies itself. It needs an X11
+windows. That is why the lens never magnifies itself. The pointer
+styles work the same way: the real pointer is hidden, and the chosen one
+is drawn in a small window that follows the mouse and lets every click
+through. It needs an X11
 desktop, such as Sona's own desktop or MATE. It does not work on Wayland.
 
 BUILDING AND TESTING

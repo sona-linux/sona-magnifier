@@ -204,6 +204,92 @@ shot("7-focus-followed")
 # ----- the settings window -----
 mag("--off").wait(timeout=10)
 expect_px("--off: the screen is plain again", 150, 150, RED)
+# ----- pointer styles, with the magnifier off -----
+
+
+def region(x, y, w, h):
+    data = root.get_image(x, y, w, h, X.ZPixmap, 0xffffffff).data
+    a = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+    return a[..., 2].astype(int), a[..., 1].astype(int), a[..., 0].astype(int)
+
+
+def count(x, y, w, h, color, tol=60):
+    r, g, b = region(x, y, w, h)
+    return int(((abs(r - color[0]) <= tol) & (abs(g - color[1]) <= tol)
+                & (abs(b - color[2]) <= tol)).sum())
+
+
+def expect_count(name, x, y, w, h, color, at_least, timeout=6.0):
+    ok = wait_for(lambda: count(x, y, w, h, color) >= at_least, timeout)
+    check(name, ok, "%d pixels of %s, wanted %d" % (count(x, y, w, h, color), color, at_least))
+
+
+BLACK = (0, 0, 0)
+mouse(400, 300)
+check("no drawn pointer before the pointer settings", count(395, 295, 90, 120, BLACK) < 20,
+      str(count(395, 295, 90, 120, BLACK)))
+for _ in range(4):
+    key("super+alt+period")
+expect_spoken("a bigger pointer is said", "message: Pointer size 3 times")
+check("pointer size 3 saved", wait_for(lambda: setting("pointer_size") == 3.0))
+expect_count("the normal pointer, 3 times bigger, is drawn", 395, 295, 90, 120, BLACK, 150)
+AUTOSTART = os.path.join(os.environ["XDG_CONFIG_HOME"], "autostart", "sona-magnifier.desktop")
+check("a chosen pointer starts at log in", wait_for(lambda: os.path.exists(AUTOSTART)))
+check("...with --login, which leaves the magnifier off",
+      "Exec=sona-magnifier --login" in open(AUTOSTART).read())
+plain_dark = count(395, 295, 90, 120, BLACK)
+shot("10-pointer-big")
+key("super+alt+p")
+expect_spoken("the outline style is said", "Pointer: Normal pointer with an outline")
+expect_count("the outline makes the pointer darker around its edge", 385, 285, 110, 140,
+             BLACK, plain_dark + 300)
+shot("11-pointer-outline")
+key("super+alt+p")
+expect_spoken("the one color style is said", "Pointer: One color, with an outline")
+expect_count("the one color pointer is yellow", 395, 295, 90, 120, (255, 255, 0), 150)
+shot("12-pointer-yellow")
+key("super+alt+p")
+expect_spoken("the opposite of the background style is said", "Opposite of the background")
+expect_count("on the white page the pointer is black", 395, 295, 90, 120, BLACK, 150)
+mouse(605, 405)
+expect_count("on the dark blue square the pointer turns white", 600, 400, 95, 95,
+             WHITE, 150)
+shot("13-pointer-contrast-on-blue")
+key("super+alt+p")
+expect_spoken("the inverting style is said", "Pointer: Inverting")
+mouse(105, 105)
+expect_count("inverting pointer: over red it shows cyan", 100, 100, 100, 100, CYAN, 150)
+shot("14-pointer-invert-on-red")
+mouse(400, 300)
+expect_count("inverting pointer: over white it shows black", 395, 295, 90, 120, BLACK, 150)
+
+# Clicks still reach the program under the pointer.
+mouse(1100, 730)
+time.sleep(0.3)
+subprocess.run(["xdotool", "click", "1"], check=True)
+ok = wait_for(lambda: "clicked" in open(os.path.join(T, "fixture.log")).read(), 4)
+check("a click goes through the pointer to the button under it", ok)
+
+# Inside the magnified view, the view draws the same inverting pointer.
+mouse(110, 110)
+mag("--on").wait(timeout=10)
+expect_count("magnified inverting pointer shows cyan over the magnified red square",
+             440, 400, 150, 200, CYAN, 500)
+shot("15-pointer-invert-magnified")
+mag("--off").wait(timeout=10)
+
+key("super+alt+p")
+expect_spoken("back to the normal pointer is said", "Pointer: Normal pointer")
+for _ in range(4):
+    key("super+alt+comma")
+check("pointer back to size 1", wait_for(lambda: setting("pointer_size") == 1.0))
+check("the normal pointer no longer starts at log in",
+      wait_for(lambda: not os.path.exists(AUTOSTART)))
+mouse(400, 300)
+ok = wait_for(lambda: count(395, 295, 90, 120, BLACK) < 20)
+check("with the normal pointer at size 1, nothing is drawn any more", ok,
+      str(count(395, 295, 90, 120, BLACK)))
+
 mag("--settings").wait(timeout=10)
 found = wait_for(lambda: subprocess.run(
     ["xdotool", "search", "--name", "^Sona Magnifier$"],
@@ -265,6 +351,28 @@ except subprocess.TimeoutExpired:
     main.kill()
     check("--quit ends the program", False)
 expect_px("after quitting, the screen is plain", 150, 150, RED)
+
+# ----- log in with a chosen pointer and the magnifier not set to start -----
+with open(SETTINGS, encoding="utf-8") as f:
+    saved = json.load(f)
+saved.update(pointer_style="invert", pointer_size=3.0, start_at_login=False, on_at_start=True)
+with open(SETTINGS, "w", encoding="utf-8") as f:
+    json.dump(saved, f)
+login = mag("--login")
+mouse(105, 105)
+expect_count("at log in, the inverting pointer is drawn", 100, 100, 100, 100, CYAN, 150)
+check("at log in, the magnifier stays off (the page is not magnified)",
+      near(px(150, 150), RED) and near(px(250, 250), WHITE))
+shot("16-login-pointer-only")
+mag("--quit").wait(timeout=10)
+try:
+    login.wait(timeout=8)
+    check("--quit ends it", True)
+except subprocess.TimeoutExpired:
+    login.kill()
+    check("--quit ends it", False)
+ok = wait_for(lambda: count(100, 100, 100, 100, CYAN) < 20)
+check("after quitting, the drawn pointer is gone", ok)
 
 failed = [n for n, ok in results if not ok]
 print("\n%d checks, %d failed" % (len(results), len(failed)))

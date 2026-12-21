@@ -9,7 +9,8 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import filters, hotkeys  # noqa: E402
+from . import filters, hotkeys, pointer  # noqa: E402
+from .capture import SharedScreen  # noqa: E402
 from .settings import Settings, clamp_zoom, zoom_words  # noqa: E402
 from .speech import Speaker  # noqa: E402
 from .tracking import FocusTracker  # noqa: E402
@@ -31,6 +32,9 @@ ACTIONS = {
     "stop-speaking": "Stop reading",
     "lens-bigger": "Make the lens bigger",
     "lens-smaller": "Make the lens smaller",
+    "next-pointer": "Next pointer style",
+    "pointer-bigger": "Make the pointer bigger",
+    "pointer-smaller": "Make the pointer smaller",
     "settings": "Open the settings window",
     "quit": "Quit Sona Magnifier",
 }
@@ -38,8 +42,8 @@ ACTIONS = {
 AUTOSTART = """[Desktop Entry]
 Type=Application
 Name=Sona Magnifier
-Comment=Start the screen magnifier at log in
-Exec=sona-magnifier --background
+Comment=Start the screen magnifier, or the chosen mouse pointer, at log in
+Exec=sona-magnifier --login
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 """
@@ -64,7 +68,10 @@ class App(Gtk.Application):
         for action, text in ACTIONS.items():
             add(action, 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, text, None)
         add("background", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
-            "Start without opening the settings window (used at log in)", None)
+            "Start without opening the settings window", None)
+        add("login", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+            "Start at log in: the chosen pointer, and the magnifier if it "
+            "is set to start at log in", None)
 
     # ----- start -----
 
@@ -72,7 +79,9 @@ class App(Gtk.Application):
         Gtk.Application.do_startup(self)
         self.settings = Settings()
         self.speaker = Speaker(self.settings)
-        self.magnifier = Magnifier(self.settings)
+        self.screen = SharedScreen()
+        self.magnifier = Magnifier(self.settings, self.screen)
+        self.pointer = pointer.PointerOverlay(self.settings, self.screen, self.magnifier)
         self.keys = hotkeys.Hotkeys(lambda action: self.run_action(action, from_key=True))
         self.tracker = FocusTracker(
             self.magnifier.focus_moved,
@@ -89,18 +98,26 @@ class App(Gtk.Application):
             self.started = True
             if self.settings["hotkeys"]:
                 self.keys.start()
+            # The chosen pointer works whether the magnifier is on or off.
+            self.pointer.update()
             self._update_tracking()
-            if opts.get("background"):
+            self._update_autostart()
+            if opts.get("login"):
+                # Started at log in: maybe only to draw the chosen pointer.
+                if self.settings["start_at_login"] and self.settings["on_at_start"]:
+                    self.turn_on(say=False)
+            elif opts.get("background"):
                 if self.settings["on_at_start"]:
                     self.turn_on(say=False)
             elif not any(a in opts for a in ACTIONS):
                 self.turn_on(say=False)
+        quiet = opts.get("background") or opts.get("login")
         acted = False
         for action in ACTIONS:
             if opts.get(action):
                 self.run_action(action)
                 acted = True
-        if not acted and not opts.get("background"):
+        if not acted and not quiet:
             self.show_settings()
         return 0
 
@@ -154,6 +171,16 @@ class App(Gtk.Application):
             if not m.active:
                 self.turn_on(say=False)
             self.tell("Lens %d by %d" % (w, h))
+        elif action == "next-pointer":
+            ids = pointer.STYLE_IDS
+            i = ids.index(s["pointer_style"]) if s["pointer_style"] in ids else 0
+            s.set("pointer_style", ids[(i + 1) % len(ids)])
+            self.tell("Pointer: " + pointer.STYLE_NAMES[s["pointer_style"]])
+        elif action in ("pointer-bigger", "pointer-smaller"):
+            step = 0.5 if action == "pointer-bigger" else -0.5
+            size = min(pointer.SIZE_MAX, max(pointer.SIZE_MIN, float(s["pointer_size"]) + step))
+            s.set("pointer_size", size)
+            self.tell("Pointer size " + zoom_words(size))
         elif action == "settings":
             self.show_settings()
         elif action == "quit":
@@ -195,6 +222,7 @@ class App(Gtk.Application):
 
     def quit_all(self):
         self.magnifier.stop()
+        self.pointer.stop()
         self.keys.stop()
         self.tracker.stop()
         self.speaker.close()
@@ -250,14 +278,29 @@ class App(Gtk.Application):
             self._update_tracking()
         elif key.startswith("speech_"):
             self.speaker.apply_voice()
-        elif key == "start_at_login":
-            path = autostart_path()
-            if value:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(AUTOSTART)
+        elif key == "start_at_login" or key in pointer.SETTINGS_KEYS:
+            self._update_autostart()
+
+    def _update_autostart(self):
+        """Start at log in when the person asked for it, or when they chose
+        a pointer other than the normal one (so it is there after log in,
+        even with the magnifier off)."""
+        path = autostart_path()
+        wanted = self.settings["start_at_login"] or pointer.custom_active(self.settings)
+        try:
+            if wanted:
+                current = None
+                if os.path.exists(path):
+                    with open(path, encoding="utf-8") as f:
+                        current = f.read()
+                if current != AUTOSTART:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(AUTOSTART)
             elif os.path.exists(path):
                 os.remove(path)
+        except OSError:
+            pass
 
     def _update_tracking(self):
         on = self.magnifier.active
