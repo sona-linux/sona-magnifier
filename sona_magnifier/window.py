@@ -3,7 +3,7 @@ and an underlined letter (Alt+letter) to reach it."""
 
 from gi.repository import Gdk, GdkX11, Gtk
 
-from . import filters, hotkeys
+from . import filters, hotkeys, pointer
 from .settings import ZOOM_MAX, ZOOM_MIN, zoom_words
 
 CSS = b"""
@@ -44,6 +44,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         box.pack_start(notebook, True, True, 0)
         notebook.append_page(self._zoom_page(), Gtk.Label(label="Zoom and view"))
         notebook.append_page(self._colors_page(), Gtk.Label(label="Colors"))
+        notebook.append_page(self._pointer_page(), Gtk.Label(label="Pointer"))
         notebook.append_page(self._follow_page(), Gtk.Label(label="Following"))
         notebook.append_page(self._speech_page(), Gtk.Label(label="Reading aloud"))
         notebook.append_page(self._keys_page(), Gtk.Label(label="Keys and start"))
@@ -180,7 +181,6 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._combo(grid, "Full screen _tracking", "tracking", TRACKING_OPTIONS)
         self._check(grid, "_Smooth the edges of magnified text", "smooth")
         self._check(grid, "Show the _pointer in the magnifier", "show_pointer")
-        self._spin(grid, "Pointer si_ze (times bigger)", "pointer_size", 1, 6, 0.5, 1, float)
         self._spin(grid, "_Updates per second", "frame_rate", 5, 60, 5)
         self._note(grid, "Full screen magnifies the whole screen. The lens is a "
                    "magnifying glass around the pointer. Super+Alt+V switches "
@@ -217,6 +217,26 @@ class SettingsWindow(Gtk.ApplicationWindow):
                    "The high contrast schemes turn dark text and light pages into "
                    "the two colors named; turn on Invert if a page comes out the "
                    "wrong way round.")
+        return page
+
+    def _pointer_page(self):
+        grid, page = self._grid()
+        self._combo(grid, "_Pointer style (Super+Alt+P for the next)", "pointer_style",
+                    pointer.STYLES)
+        self._spin(grid, "Pointer si_ze, times bigger (Super+Alt+Period and Comma)",
+                   "pointer_size", pointer.SIZE_MIN, pointer.SIZE_MAX, 0.5, 1, float)
+        colors = [(c, pointer.COLOR_NAMES[c]) for c in pointer.COLOR_IDS]
+        self._combo(grid, "Pointer _color, for the one color style", "pointer_color", colors)
+        self._combo(grid, "_Outline color", "pointer_outline_color", colors)
+        self._spin(grid, "Outline _thickness (0 for none)", "pointer_outline_width", 0, 12, 1)
+        self._note(grid, "The pointer keeps the shape the program gives it: the "
+                   "arrow, the text cursor, the hand on a link. The inverting "
+                   "pointer shows the opposite colors of whatever is under it, "
+                   "such as text. The opposite of the background pointer is black "
+                   "on light places and white on dark ones. Your pointer works "
+                   "with the magnifier on or off, and comes back after you log "
+                   "in. Only Quit Sona Magnifier puts the normal pointer back "
+                   "until the next log in.")
         return page
 
     def _follow_page(self):
@@ -311,8 +331,11 @@ class SettingsWindow(Gtk.ApplicationWindow):
                              "started. Sona Manager's Keyboard Shortcuts page lists them.")
         else:
             self._check(grid, "Use Sona Magnifier's _keys", "hotkeys")
-        self._check(grid, "Start Sona Magnifier when I _log in", "start_at_login")
+        self._check(grid, "Start the magnifier when I _log in", "start_at_login")
         self._check(grid, "Turn the magnifier _on when it starts", "on_at_start")
+        self._note(grid, "A pointer you chose on the Pointer page comes back "
+                   "after you log in by itself, even when the magnifier does "
+                   "not start.")
         view = Gtk.TextView()
         view.set_editable(False)
         view.set_cursor_visible(True)

@@ -22,6 +22,9 @@ KEYS = [
                      "press again to stop"),
     (["bracketright"], "lens-bigger", "Super+Alt+Right Bracket: make the lens bigger"),
     (["bracketleft"], "lens-smaller", "Super+Alt+Left Bracket: make the lens smaller"),
+    (["p"], "next-pointer", "Super+Alt+P: next pointer style"),
+    (["period"], "pointer-bigger", "Super+Alt+Period: make the pointer bigger"),
+    (["comma"], "pointer-smaller", "Super+Alt+Comma: make the pointer smaller"),
     (["o"], "settings", "Super+Alt+O: open Sona Magnifier's settings"),
 ]
 

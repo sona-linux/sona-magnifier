@@ -9,11 +9,10 @@ import sys
 import time
 
 import cairo
-import numpy as np
 from gi.repository import Gdk, GLib, Gtk
 
 from . import filters
-from .capture import ScreenCapture
+from .pointer import PartsCache, is_light
 
 # SONA_MAGNIFIER_DEBUG=1 prints how long reading the screen takes.
 DEBUG = bool(os.environ.get("SONA_MAGNIFIER_DEBUG"))
@@ -82,17 +81,16 @@ class Toast:
 
 
 class Magnifier:
-    def __init__(self, settings):
+    def __init__(self, settings, screen):
         self.s = settings
+        self.screen = screen        # the shared screen reader
         self.cap = None
         self.win = None
         self.area = None
         self.toast = Toast()
         self.active = False
         self.timer = None
-        self.io_watch = None
         self.filter = filters.from_settings(settings)
-        self.pointer_hidden = False
         self.last_pointer = None
         self.focus_point = None
         self.focus_pending = False
@@ -100,7 +98,10 @@ class Magnifier:
         self.edge_origin = None         # for "move at the edge" tracking
         self.frame = None               # (surface, array, gx, gy, gw, gh)
         self.geom = None                # (win_x, win_y, win_w, win_h, sx, sy, z)
-        self.cursor = None              # (surface, xhot, yhot, array)
+        self.cursor = None              # the program's pointer picture
+        self.cursor_seen = 0
+        self.seen_serial = 0
+        self.pointer_parts = PartsCache(settings)
         self.last_raise = 0.0
         self.force = True
         self.error = None
@@ -111,11 +112,9 @@ class Magnifier:
     def start(self):
         if self.active:
             return True
-        try:
-            self.cap = ScreenCapture()
-        except Exception as exc:
-            self.error = str(exc)
-            self.cap = None
+        self.cap = self.screen.acquire("view")
+        if self.cap is None:
+            self.error = self.screen.error
             return False
         self.error = None
         self.win = _popup("Sona Magnifier view")
@@ -126,10 +125,10 @@ class Magnifier:
         self.force = True
         self.frame = None
         self.cursor = None
+        self.cursor_seen = 0
         self.edge_origin = None
         self.last_pointer = None
         self.focus_pending = False
-        self.io_watch = GLib.io_add_watch(self.cap.fileno(), GLib.IO_IN, self._x_ready)
         self._restart_timer()
         self._tick()
         return True
@@ -141,18 +140,15 @@ class Magnifier:
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = None
-        if self.io_watch:
-            GLib.source_remove(self.io_watch)
-            self.io_watch = None
-        self._set_pointer_hidden(False)
         if self.win is not None:
             self.win.destroy()
             self.win = None
             self.area = None
         if self.cap is not None:
-            self.cap.close()
+            self.screen.release("view")    # also shows the real pointer
             self.cap = None
         self.frame = None
+        self.geom = None
 
     def _restart_timer(self):
         if self.timer:
@@ -167,7 +163,8 @@ class Magnifier:
         elif key == "frame_rate" and self.active:
             self._restart_timer()
         elif key in ("mode", "zoom", "lens_width", "lens_height", "tracking",
-                     "smooth", "show_pointer", "pointer_size"):
+                     "smooth", "show_pointer", "pointer_size", "pointer_style",
+                     "pointer_color", "pointer_outline_color", "pointer_outline_width"):
             self.edge_origin = None
             self.force = True
 
@@ -179,10 +176,12 @@ class Magnifier:
 
     # ----- the work done many times a second -----
 
-    def _x_ready(self, *args):
-        if self.cap is not None:
-            self.cap.pump()
-        return True
+    def view_rect(self):
+        """Where the magnified view is on the screen, or None."""
+        if not self.active or self.win is None or not self.win.get_visible() \
+                or self.geom is None:
+            return None
+        return self.geom[:4]
 
     def _our_ids(self):
         ids = set()
@@ -205,7 +204,7 @@ class Magnifier:
         if not self.active or self.cap is None:
             return False
         cap = self.cap
-        cap.exclude = self._our_ids()
+        cap.exclude_sets["view"] = self._our_ids()
         try:
             cap.pump()
             p = cap.pointer()
@@ -252,20 +251,22 @@ class Magnifier:
             self.win.move(wx, wy)
             self.win.resize(ww, wh)
 
-        regrab = (self.force or cap.dirty or self.frame is None
+        regrab = (self.force or cap.serial != self.seen_serial or self.frame is None
                   or self.frame[2:] != (gx, gy, gw, gh))
         if regrab:
             t0 = time.monotonic()
-            cap.dirty = False
-            img = cap.grab(gx, gy, gw, gh, exclude=cap.exclude)
+            self.seen_serial = cap.serial
+            img = cap.grab(gx, gy, gw, gh)
             self.filter.apply(img)
             surf = cairo.ImageSurface.create_for_data(
                 memoryview(img), cairo.FORMAT_RGB24, gw, gh, gw * 4)
             self.frame = (surf, img, gx, gy, gw, gh)
             if DEBUG:
                 self._debug_time(time.monotonic() - t0, gw, gh)
-        if cap.cursor_dirty and s["show_pointer"]:
-            self._load_cursor()
+        if s["show_pointer"] and (cap.cursor_serial != self.cursor_seen or self.cursor is None):
+            self.cursor_seen = cap.cursor_serial
+            self.cursor = cap.cursor()
+            moved = True
 
         inside = wx <= p[0] < wx + ww and wy <= p[1] < wy + wh
         self._set_pointer_hidden(inside)
@@ -328,30 +329,12 @@ class Magnifier:
             sy = py - (py - wy) / z
         return (wx, wy, ww, wh, sx, sy, z)
 
-    def _load_cursor(self):
-        c = self.cap.cursor()
-        if c is None:
-            self.cursor = None
-            return
-        w, h, xhot, yhot, pixels = c
-        arr = np.ascontiguousarray(pixels.astype(np.uint32))
-        surf = cairo.ImageSurface.create_for_data(
-            memoryview(arr.view(np.uint8)), cairo.FORMAT_ARGB32, w, h, w * 4)
-        self.cursor = (surf, xhot, yhot, arr)
-
     def _set_pointer_hidden(self, hidden):
+        if self.cap is None:
+            return
         hidden = bool(hidden and self.s["show_pointer"] and self.active
                       and self.win is not None and self.win.get_visible())
-        if hidden == self.pointer_hidden or self.cap is None:
-            return
-        try:
-            if hidden:
-                self.cap.hide_pointer()
-            else:
-                self.cap.show_pointer()
-            self.pointer_hidden = hidden
-        except Exception:
-            pass
+        self.cap.set_pointer_hidden("view", hidden)
 
     def _keep_on_top(self):
         """Stay above other windows (a menu that opens must be magnified, not
@@ -360,9 +343,10 @@ class Magnifier:
         if now - self.last_raise < 0.25:
             return
         ids = self._shown_ids()
-        if not ids or self.cap.is_on_top(ids):
+        # Our other windows (the pointer) may be above the view.
+        if not ids or self.cap.is_on_top(ids, ignore=self.cap.exclude):
             return
-        top = self.cap.top_window(exclude=ids)
+        top = self.cap.top_window(exclude=self.cap.exclude)
         info = self.cap.windows.get(top)
         if info is not None and info.override and self.cap.covers_screen(top):
             return
@@ -388,16 +372,23 @@ class Magnifier:
         pattern = cr.get_source()
         pattern.set_filter(cairo.FILTER_GOOD if self.s["smooth"] else cairo.FILTER_NEAREST)
         cr.paint()
-        if self.s["show_pointer"] and self.cursor is not None and self.last_pointer:
-            csurf, xhot, yhot, _ = self.cursor
-            k = max(1.0, float(self.s["pointer_size"]))
-            px, py = self.last_pointer
-            cr.translate(px, py)
-            cr.scale(k, k)
-            cr.set_source_surface(csurf, -xhot, -yhot)
-            cr.get_source().set_filter(cairo.FILTER_GOOD)
-            cr.paint()
         cr.restore()
+        if self.s["show_pointer"] and self.cursor is not None and self.last_pointer:
+            # The pointer in the chosen style, magnified with the screen.
+            k = max(1.0, float(self.s["pointer_size"]))
+            parts = self.pointer_parts.get(self.cursor, self.cursor_seen, k * z)
+            px, py = self.last_pointer
+            light = True
+            if parts is not None and parts.style == "contrast":
+                img = self.frame[1]
+                w0, h0, xhot, yhot, _ = self.cursor
+                x0 = int(px - xhot * k) - gx
+                y0 = int(py - yhot * k) - gy
+                patch = img[max(0, y0):max(0, y0 + int(h0 * k)),
+                            max(0, x0):max(0, x0 + int(w0 * k))]
+                light = is_light(patch)
+            if parts is not None:
+                parts.draw(cr, (px - sx) * z, (py - sy) * z, light_background=light)
         if self.s["mode"] == "lens":
             cr.set_line_width(6)
             cr.set_source_rgb(1.0, 0.85, 0.0)

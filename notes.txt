@@ -48,16 +48,76 @@ What it does:
 - "Start when I log in" writes ~/.config/autostart/sona-magnifier.desktop.
 - Command line actions: --on, --off, --toggle, --zoom-in, --zoom-out,
   --view, --invert, --next-colors, --speak, --stop-speaking,
-  --lens-bigger, --lens-smaller, --settings, --quit, --background. It
+  --lens-bigger, --lens-smaller, --next-pointer, --pointer-bigger,
+  --pointer-smaller, --settings, --quit, --background, --login. It
   runs as one copy only (GtkApplication, id org.sonalinux.Magnifier), so
   a second command goes to the running copy.
+
+POINTER STYLES (added the same day, at the user's request)
+
+The user asked for different mouse pointers for different needs: a
+bigger pointer, one in the opposite color of the background, one with an
+outline, and one that inverts as it goes across text or anything else.
+
+- Styles: normal, normal with an outline, one color with an outline,
+  opposite of the background (black on light places, white on dark,
+  with a ring of the other color), and inverting (each pixel under the
+  pointer in its opposite color, with an outline). Size 1 to 8 times,
+  fill and outline colors (9 colors), outline thickness 0 to 12.
+- Keys: Super+Alt+P (next style), Super+Alt+Period and Comma (bigger,
+  smaller). There is a Pointer page in the settings window.
+- They work with the magnifier on or off. Normal style at size 1 means
+  nothing is drawn and the real pointer is left alone.
+- A chosen pointer also comes back after log in with the magnifier off:
+  the autostart file (~/.config/autostart/sona-magnifier.desktop, Exec
+  sona-magnifier --login) is written when "Start the magnifier when I
+  log in" is on, or when a pointer other than the normal one is chosen,
+  and removed when neither is true. --login turns the magnifier on only
+  if both "Start the magnifier when I log in" and "Turn the magnifier
+  on when it starts" are on. In Sona this could later move to Sona
+  Manager or the session start instead of XDG autostart.
+- pointer.py takes the program's own pointer picture (XFixes), so the
+  shape still changes (arrow, text cursor, hand on a link). It is made
+  bigger with cairo. The outline is the shape grown with numpy (cross
+  and square steps in turn, for a rounded edge). The cursor theme's soft
+  shadow is left out of the outline and the filled styles, or it would
+  become a gray haze.
+- Outside the magnified view, the real pointer is hidden (XFixes) and
+  the chosen one is drawn in a small override-redirect window. That
+  window is shaped to the pointer (X Shape), has an empty input shape so
+  every click goes through, and follows the mouse 60 times a second. It
+  is painted with the real screen under it (read the same way the
+  magnifier reads), so edges are smooth and the inverting and
+  opposite-of-background styles know what is under them. It uses an
+  RGBA visual only so that Marco's compositor gives it no drop shadow.
+- Inside the magnified view, the view draws the same pointer at the
+  zoom times the size. The inverting style uses cairo's DIFFERENCE
+  operator there.
+- capture.py is now shared by the view and the pointer (SharedScreen):
+  one Composite redirect, one window list. Each user remembers a change
+  number (serial) instead of a shared "dirty" flag. Hiding the real
+  pointer is counted by owner, so either can ask for it.
+- Tested on the private display: 26 more checks (68 in all), with the
+  log in case: --login with a chosen pointer and the magnifier not set
+  to start draws the pointer and leaves the screen unmagnified. Each style
+  is drawn with the right colors, the inverting pointer shows cyan over
+  red and black over white, the opposite-of-background pointer turns
+  white over the dark blue square, a click goes through the pointer to
+  the button under it, the magnified view draws the inverting pointer,
+  and going back to normal at size 1 stops drawing. The pictures were
+  looked at.
+- Limits: the drawn pointer follows the mouse a little behind the
+  hardware pointer (up to about 16 ms plus drawing). In games or
+  programs that grab or warp the pointer it may look odd; Normal style
+  at size 1 turns it off.
 
 KEYS
 
 All of them are Super+Alt + a key: M (on or off), Equals or Plus (zoom
 in), Minus (zoom out), V (full screen or lens), I (invert), C (next
 color scheme), S (read the highlighted text), the Right and Left Bracket
-(lens bigger or smaller), and O (settings).
+(lens bigger or smaller), P (next pointer style), Period and Comma
+(pointer bigger or smaller), and O (settings).
 
 Checked before choosing them: sona-desktop.nix (the sxhkd keys and
 Marco's keys) uses no Super+Alt keys. Linda's gestures with the Windows
@@ -113,6 +173,7 @@ Files:
   pyproject.toml
   sona_magnifier/app.py      the program, actions, reading aloud
   sona_magnifier/view.py     full screen and lens, drawing, messages
+  sona_magnifier/pointer.py  pointer styles, and the window that draws them
   sona_magnifier/capture.py  reading the screen (Composite, Damage, XFixes)
   sona_magnifier/filters.py  invert and color schemes
   sona_magnifier/hotkeys.py  the Super+Alt keys
@@ -147,7 +208,8 @@ section 4.
     sona-reader and others). It checks that each stand-in is found
     first and stops if not.
   - tests/drive.py presses the real keys with xdotool on :87 and
-    checks pixels on the hidden screen. 42 checks, all pass: full screen
+    checks pixels on the hidden screen. 68 checks, all pass (the
+    pointer checks are listed under POINTER STYLES): full screen
     zoom, invert, every color scheme, zoom in and out, the lens (it
     shows the right place, has its border, and leaves the rest of the
     screen alone), the lens size keys, reading highlighted text and

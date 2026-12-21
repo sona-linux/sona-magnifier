@@ -56,9 +56,13 @@ class ScreenCapture:
         self.width, self.height = geo.width, geo.height
         self.windows = {}        # id -> WinInfo
         self.stack = []          # ids, bottom to top
-        self.dirty = True        # something changed since the last picture
-        self.exclude = set()     # the magnifier's own windows
-        self.cursor_dirty = True
+        # Counts up whenever something on the screen changed. Each user (the
+        # view, the pointer) remembers the last number it saw.
+        self.serial = 1
+        self.cursor_serial = 1   # the same, for the pointer's picture
+        self.exclude_sets = {}   # our own windows, by who owns them
+        self.hide_owners = set() # who wants the real pointer hidden
+        self.pointer_hidden = False
         self.background = None
         self.root_pixmap_atom = self.d.intern_atom("_XROOTPMAP_ID")
 
@@ -77,7 +81,14 @@ class ScreenCapture:
     def _x_error(self, err, request):
         # Windows come and go all the time; a window that vanished between
         # two requests is normal, not a problem.
-        self.dirty = True
+        self.serial += 1
+
+    @property
+    def exclude(self):
+        ids = set()
+        for group in self.exclude_sets.values():
+            ids |= group
+        return ids
 
     # ----- the list of windows -----
 
@@ -112,7 +123,7 @@ class ScreenCapture:
             self.stack.remove(wid)
         if info.damage is not None:
             self.d.damage_destroy(info.damage)
-        self.dirty = True
+        self.serial += 1
 
     def _watch_damage(self, info):
         if info.damage is None and info.input_output:
@@ -141,20 +152,20 @@ class ScreenCapture:
         t = e.type
         name = e.__class__.__name__
         ours = getattr(getattr(e, "window", None), "id", None) in self.exclude
-        was_dirty = self.dirty
+        was = self.serial
         self._handle(e, t, name)
         if ours:
             # Our own windows moving or showing change nothing in the picture.
-            self.dirty = was_dirty
+            self.serial = was
 
     def _handle(self, e, t, name):
         if name == "DamageNotify":
             self.d.damage_subtract(e.damage)
             if e.drawable.id not in self.exclude:
-                self.dirty = True
+                self.serial += 1
             return
         if name == "DisplayCursorNotify":
-            self.cursor_dirty = True
+            self.cursor_serial += 1
             return
         if t == X.CreateNotify:
             if e.parent.id == self.root.id:
@@ -166,7 +177,7 @@ class ScreenCapture:
             if info:
                 info.mapped = True
                 self._watch_damage(info)
-                self.dirty = True
+                self.serial += 1
         elif t == X.UnmapNotify:
             info = self.windows.get(e.window.id)
             if info:
@@ -174,12 +185,12 @@ class ScreenCapture:
                 if info.damage is not None:
                     self.d.damage_destroy(info.damage)
                     info.damage = None
-                self.dirty = True
+                self.serial += 1
         elif t == X.ConfigureNotify:
             if e.window.id == self.root.id:
                 self.width, self.height = e.width, e.height
                 self.background = None
-                self.dirty = True
+                self.serial += 1
                 return
             info = self.windows.get(e.window.id)
             if info:
@@ -187,7 +198,7 @@ class ScreenCapture:
                 info.bw = e.border_width
                 above = e.above_sibling.id if e.above_sibling else 0
                 self._restack(e.window.id, above)
-                self.dirty = True
+                self.serial += 1
         elif t == X.ReparentNotify:
             if e.parent.id == self.root.id:
                 self._add(e.window)
@@ -201,11 +212,11 @@ class ScreenCapture:
                     self.stack.append(wid)
                 else:
                     self.stack.insert(0, wid)
-                self.dirty = True
+                self.serial += 1
         elif t == X.PropertyNotify:
             if e.atom == self.root_pixmap_atom:
                 self.background = None
-                self.dirty = True
+                self.serial += 1
 
     # ----- reading the screen -----
 
@@ -217,14 +228,15 @@ class ScreenCapture:
                 return wid
         return None
 
-    def is_on_top(self, ids):
-        """Are our windows (ids) above every other shown window?"""
+    def is_on_top(self, ids, ignore=()):
+        """Are these windows (ids) above every other shown window? Windows
+        in ignore (our other windows) do not count."""
         ours = [self.stack.index(i) for i in ids if i in self.stack]
         if len(ours) != len(ids):
             return False
         for idx in range(len(self.stack) - 1, min(ours), -1):
             wid = self.stack[idx]
-            if wid not in ids and self.windows[wid].mapped:
+            if wid not in ids and wid not in ignore and self.windows[wid].mapped:
                 return False
         return True
 
@@ -255,10 +267,12 @@ class ScreenCapture:
         self.background = bg
         return bg
 
-    def grab(self, x, y, w, h, exclude=()):
+    def grab(self, x, y, w, h, exclude=None):
         """A picture of the screen rectangle, as (h, w, 4) uint8 (B, G, R, x).
 
         Parts outside the screen are black."""
+        if exclude is None:
+            exclude = self.exclude
         out = np.zeros((h, w, 4), np.uint8)
         out[..., 3] = 255
         # The part of the rectangle that is on the screen.
@@ -317,7 +331,6 @@ class ScreenCapture:
 
     def cursor(self):
         """The pointer's picture: (width, height, xhot, yhot, ARGB uint32 array)."""
-        self.cursor_dirty = False
         try:
             c = self.d.xfixes_get_cursor_image(self.root)
         except error.XError:
@@ -327,13 +340,25 @@ class ScreenCapture:
         pixels = np.array(c.cursor_image, dtype=np.uint32).reshape(c.height, c.width)
         return c.width, c.height, c.xhot, c.yhot, pixels
 
-    def hide_pointer(self):
-        self.root.xfixes_hide_cursor()
-        self.d.flush()
-
-    def show_pointer(self):
-        self.root.xfixes_show_cursor()
-        self.d.flush()
+    def set_pointer_hidden(self, owner, hidden):
+        """Hide the real pointer while anyone (the view, the pointer styles)
+        draws its own. The X server shows it again by itself if we end."""
+        if hidden:
+            self.hide_owners.add(owner)
+        else:
+            self.hide_owners.discard(owner)
+        want = bool(self.hide_owners)
+        if want == self.pointer_hidden:
+            return
+        try:
+            if want:
+                self.root.xfixes_hide_cursor()
+            else:
+                self.root.xfixes_show_cursor()
+            self.d.flush()
+            self.pointer_hidden = want
+        except error.XError:
+            pass
 
     def close(self):
         try:
@@ -341,3 +366,49 @@ class ScreenCapture:
             self.d.close()
         except Exception:
             pass
+
+
+class SharedScreen:
+    """One ScreenCapture for everyone who needs it (the magnified view and
+    the pointer styles), kept while anyone uses it."""
+
+    def __init__(self):
+        self.cap = None
+        self.users = set()
+        self.watch = None
+        self.error = None
+
+    def acquire(self, user):
+        if self.cap is None:
+            from gi.repository import GLib
+            try:
+                self.cap = ScreenCapture()
+            except Exception as exc:
+                self.error = str(exc)
+                return None
+            self.error = None
+            self.watch = GLib.io_add_watch(self.cap.fileno(), GLib.IO_IN, self._ready)
+        self.users.add(user)
+        return self.cap
+
+    def release(self, user):
+        self.users.discard(user)
+        if self.cap is None:
+            return
+        self.cap.exclude_sets.pop(user, None)
+        self.cap.set_pointer_hidden(user, False)
+        if not self.users:
+            from gi.repository import GLib
+            if self.watch:
+                GLib.source_remove(self.watch)
+                self.watch = None
+            self.cap.close()
+            self.cap = None
+
+    def _ready(self, *args):
+        if self.cap is not None:
+            try:
+                self.cap.pump()
+            except Exception:
+                pass
+        return True
