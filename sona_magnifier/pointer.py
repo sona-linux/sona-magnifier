@@ -205,6 +205,23 @@ SETTINGS_KEYS = ("pointer_style", "pointer_size", "pointer_color",
                  "pointer_outline_color", "pointer_outline_width")
 
 
+_lock_seen = {}
+
+
+def screen_locked(cap):
+    """Is a window that is not ours, with no window manager (a screen
+    lock), on top and covering the screen? Looked at four times a second."""
+    now = time.monotonic()
+    seen = _lock_seen.get(id(cap))
+    if seen is not None and now - seen[0] < 0.25:
+        return seen[1]
+    top = cap.top_window(exclude=cap.exclude)
+    info = cap.windows.get(top)
+    locked = bool(info is not None and info.override and cap.covers_screen(top))
+    _lock_seen[id(cap)] = (now, locked)
+    return locked
+
+
 class PartsCache:
     """Builds a pointer again only when its picture, size or style changed."""
 
@@ -304,16 +321,26 @@ class PointerOverlay:
         except Exception:
             GLib.idle_add(self.stop)
             return False
+        if screen_locked(cap):
+            # A screen lock is on top, and this pointer must not be: give
+            # back the real pointer, or there would be none on the lock.
+            cap.set_pointer_hidden("pointer", False)
+            if self.win.get_visible():
+                self.win.hide()
+            self.last = None
+            return True
         cap.set_pointer_hidden("pointer", True)
         rect = self.magnifier.view_rect()
-        if rect is not None and self.s["show_pointer"]:
+        over_view = False
+        if rect is not None:
             x, y, w, h = rect
-            if x <= p[0] < x + w and y <= p[1] < y + h:
-                # The magnified view draws the pointer here.
-                if self.win.get_visible():
-                    self.win.hide()
-                self.last = None
-                return True
+            over_view = x <= p[0] < x + w and y <= p[1] < y + h
+        if over_view and self.s["show_pointer"]:
+            # The magnified view draws the pointer here.
+            if self.win.get_visible():
+                self.win.hide()
+            self.last = None
+            return True
         parts = self.cache.get(self.cursor, self.cursor_seen, float(self.s["pointer_size"]))
         if parts is None:
             return True
@@ -324,7 +351,12 @@ class PointerOverlay:
         self.last = state
         x0 = int(round(p[0] - parts.hx))
         y0 = int(round(p[1] - parts.hy))
-        bg = cap.grab(x0, y0, parts.w, parts.h)
+        # Over the magnified view, what is under the pointer is the view:
+        # read it with the view, not the desktop below it.
+        exclude = None
+        if over_view:
+            exclude = cap.exclude - cap.exclude_sets.get("view", set())
+        bg = cap.grab(x0, y0, parts.w, parts.h, exclude=exclude)
         surf = cairo.ImageSurface.create_for_data(
             memoryview(bg), cairo.FORMAT_RGB24, parts.w, parts.h, parts.w * 4)
         cr = cairo.Context(surf)
@@ -355,9 +387,7 @@ class PointerOverlay:
         mine = {gw.get_xid()}
         if self.cap.is_on_top(mine):
             return
-        top = self.cap.top_window(exclude=self.cap.exclude)
-        info = self.cap.windows.get(top)
-        if info is not None and info.override and self.cap.covers_screen(top):
+        if screen_locked(self.cap):
             return       # a screen lock: do not fight it
         self.last_raise = now
         gw.raise_()

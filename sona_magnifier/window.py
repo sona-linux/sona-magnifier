@@ -331,8 +331,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
                              "started. Sona Manager's Keyboard Shortcuts page lists them.")
         else:
             self._check(grid, "Use Sona Magnifier's _keys", "hotkeys")
-        self._check(grid, "Start the magnifier when I _log in", "start_at_login")
-        self._check(grid, "Turn the magnifier _on when it starts", "on_at_start")
+        self._check(grid, "Turn the magnifier on when I _log in", "start_at_login")
         self._note(grid, "A pointer you chose on the Pointer page comes back "
                    "after you log in by itself, even when the magnifier does "
                    "not start.")

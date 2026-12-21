@@ -77,8 +77,10 @@ Every control has an underlined letter: Alt and that letter goes to it.
 Closing the window leaves the magnifier and its keys working. "Quit Sona
 Magnifier" ends it.
 
-On the Keys and start page, "Start the magnifier when I log in" starts
-it by itself at every log in.
+On the Keys and start page, "Turn the magnifier on when I log in" turns
+magnification on by itself at every log in. Switching Sona Magnifier off
+in your desktop's Startup programs list keeps it off; ticking this box
+again turns it back on.
 
 Your pointer works with the magnifier on or off. When you choose a
 pointer other than the normal one, Sona Magnifier also starts at log in

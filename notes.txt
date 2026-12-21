@@ -70,12 +70,13 @@ outline, and one that inverts as it goes across text or anything else.
   nothing is drawn and the real pointer is left alone.
 - A chosen pointer also comes back after log in with the magnifier off:
   the autostart file (~/.config/autostart/sona-magnifier.desktop, Exec
-  sona-magnifier --login) is written when "Start the magnifier when I
-  log in" is on, or when a pointer other than the normal one is chosen,
-  and removed when neither is true. --login turns the magnifier on only
-  if both "Start the magnifier when I log in" and "Turn the magnifier
-  on when it starts" are on. In Sona this could later move to Sona
-  Manager or the session start instead of XDG autostart.
+  sona-magnifier --login) is written when "Turn the magnifier on when I
+  log in" is ticked, or when a pointer other than the normal one is
+  chosen and no file is there yet, and removed when neither is wanted. It
+  is only touched when one of those settings changes, never at start, so
+  switching it off in Startup programs (Hidden=true) stays off. --login
+  turns magnification on when "Turn the magnifier on when I log in" is
+  ticked. on_at_start (no box in the window) is only for --background.
 - pointer.py takes the program's own pointer picture (XFixes), so the
   shape still changes (arrow, text cursor, hand on a link). It is made
   bigger with cairo. The outline is the shape grown with numpy (cross

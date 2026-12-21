@@ -12,10 +12,35 @@ import cairo
 from gi.repository import Gdk, GLib, Gtk
 
 from . import filters
-from .pointer import PartsCache, is_light
+from .pointer import PartsCache, is_light, screen_locked
 
 # SONA_MAGNIFIER_DEBUG=1 prints how long reading the screen takes.
 DEBUG = bool(os.environ.get("SONA_MAGNIFIER_DEBUG"))
+
+# The magnified pointer is made at most this many times its size; above
+# that it is scaled up when drawn.
+POINTER_BUILD_MAX = 6.0
+
+
+def monitor_at(x, y):
+    """(x, y, width, height) of the monitor that holds a point, or None."""
+    display = Gdk.Display.get_default()
+    if display is None:
+        return None
+    mon = display.get_monitor_at_point(int(x), int(y))
+    if mon is None:
+        return None
+    g = mon.get_geometry()
+    return g.x, g.y, g.width, g.height
+
+
+def pointer_position():
+    display = Gdk.Display.get_default()
+    seat = display.get_default_seat() if display is not None else None
+    if seat is None:
+        return None
+    _, x, y = seat.get_pointer().get_position()
+    return x, y
 
 
 def _click_through(widget):
@@ -64,9 +89,15 @@ class Toast:
         self.label.set_text(text)
         self.win.resize(1, 1)
         self.win.show_all()
+        # Centred on the monitor the person works on, not across two.
         screen = Gdk.Screen.get_default()
+        mx, my, mw = 0, 0, screen.get_width()
+        p = pointer_position()
+        mon = monitor_at(*p) if p else None
+        if mon is not None:
+            mx, my, mw = mon[0], mon[1], mon[2]
         w, _ = self.win.get_size()
-        self.win.move(max(0, (screen.get_width() - w) // 2), 40)
+        self.win.move(mx + max(0, (mw - w) // 2), my + 40)
         gw = self.win.get_window()
         if gw is not None:
             gw.raise_()
@@ -269,7 +300,9 @@ class Magnifier:
             moved = True
 
         inside = wx <= p[0] < wx + ww and wy <= p[1] < wy + wh
-        self._set_pointer_hidden(inside)
+        # Under a screen lock the view stays below it: the real pointer
+        # must show there.
+        self._set_pointer_hidden(inside and not screen_locked(cap))
         self._keep_on_top()
 
         if regrab or moved or self.force or self.geom != geom:
@@ -293,12 +326,15 @@ class Magnifier:
         W, H = cap.width, cap.height
         px, py = self.poi
         if full:
-            ww, wh = W, H
-            wx = wy = 0
-            vw, vh = W / z, H / z
+            # The monitor that holds the point of interest: with two, the
+            # view fills that one, not both with the seam in the middle.
+            mon = monitor_at(px, py) or (0, 0, W, H)
+            wx, wy, ww, wh = mon
+            vw, vh = ww / z, wh / z
             mode = self.s["tracking"]
             if mode == "proportional":
-                sx, sy = px - px / z, py - py / z
+                sx = px - (px - wx) / z
+                sy = py - (py - wy) / z
             elif mode == "edge":
                 if self.edge_origin is None:
                     self.edge_origin = (px - vw / 2, py - vh / 2)
@@ -315,8 +351,8 @@ class Magnifier:
                 sx, sy = ox, oy
             else:
                 sx, sy = px - vw / 2, py - vh / 2
-            sx = min(max(0.0, sx), W - vw)
-            sy = min(max(0.0, sy), H - vh)
+            sx = min(max(float(wx), sx), wx + ww - vw)
+            sy = min(max(float(wy), sy), wy + wh - vh)
             if mode == "edge":
                 self.edge_origin = (sx, sy)
         else:
@@ -346,9 +382,7 @@ class Magnifier:
         # Our other windows (the pointer) may be above the view.
         if not ids or self.cap.is_on_top(ids, ignore=self.cap.exclude):
             return
-        top = self.cap.top_window(exclude=self.cap.exclude)
-        info = self.cap.windows.get(top)
-        if info is not None and info.override and self.cap.covers_screen(top):
+        if screen_locked(self.cap):
             return
         self.last_raise = now
         self.win.get_window().raise_()
@@ -376,7 +410,11 @@ class Magnifier:
         if self.s["show_pointer"] and self.cursor is not None and self.last_pointer:
             # The pointer in the chosen style, magnified with the screen.
             k = max(1.0, float(self.s["pointer_size"]))
-            parts = self.pointer_parts.get(self.cursor, self.cursor_seen, k * z)
+            # Built at most POINTER_BUILD_MAX times, then scaled when drawn:
+            # built at zoom 32 times size 8 it would take seconds and
+            # gigabytes, each time the pointer's shape changes.
+            built = min(k * z, POINTER_BUILD_MAX)
+            parts = self.pointer_parts.get(self.cursor, self.cursor_seen, built)
             px, py = self.last_pointer
             light = True
             if parts is not None and parts.style == "contrast":
@@ -388,7 +426,12 @@ class Magnifier:
                             max(0, x0):max(0, x0 + int(w0 * k))]
                 light = is_light(patch)
             if parts is not None:
-                parts.draw(cr, (px - sx) * z, (py - sy) * z, light_background=light)
+                cr.save()
+                cr.translate((px - sx) * z, (py - sy) * z)
+                f = k * z / built
+                cr.scale(f, f)
+                parts.draw(cr, 0, 0, light_background=light)
+                cr.restore()
         if self.s["mode"] == "lens":
             cr.set_line_width(6)
             cr.set_source_rgb(1.0, 0.85, 0.0)

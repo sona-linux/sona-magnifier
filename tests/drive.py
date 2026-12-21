@@ -413,6 +413,56 @@ except subprocess.TimeoutExpired:
     service.kill()
     check("Sona desktop: --quit ends it", False)
 
+# ----- log in: one tick turns it on; a Startup programs switch stays off -----
+switched_off = (
+    "[Desktop Entry]\nType=Application\nName=Sona Magnifier\n"
+    "Exec=sona-magnifier --login\nHidden=true\nX-Sona-Autostart-enabled=false\n")
+os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+with open(AUTOSTART, "w", encoding="utf-8") as f:
+    f.write(switched_off)
+with open(SETTINGS, encoding="utf-8") as f:
+    saved = json.load(f)
+saved.update(start_at_login=True, pointer_style="outline")
+saved.pop("on_at_start", None)
+with open(SETTINGS, "w", encoding="utf-8") as f:
+    json.dump(saved, f)
+mouse(150, 150)
+login = mag("--login")
+check("log in, with only 'Turn the magnifier on when I log in': it magnifies",
+      wait_for(lambda: not (near(px(150, 150), RED) and near(px(250, 250), WHITE)),
+               timeout=10))
+with open(AUTOSTART, encoding="utf-8") as f:
+    check("starting does not undo the switch in Startup programs", f.read() == switched_off)
+mag("--quit").wait(timeout=10)
+try:
+    login.wait(timeout=8)
+except subprocess.TimeoutExpired:
+    login.kill()
+
+# ----- zoom 32 with the biggest outlined pointer: still quick -----
+with open(SETTINGS, encoding="utf-8") as f:
+    saved = json.load(f)
+saved.update(zoom=32.0, pointer_size=8.0, pointer_style="outline", on_at_start=True,
+             start_at_login=False)
+with open(SETTINGS, "w", encoding="utf-8") as f:
+    json.dump(saved, f)
+mouse(300, 300)
+big = mag("--background")
+time.sleep(3)
+before = len(spoken())
+t0 = time.monotonic()
+mag("--zoom-out").wait(timeout=20)
+ok = wait_for(lambda: "message: Zoom 31.5 times" in spoken()[before:], timeout=8)
+check("zoom 32, pointer size 8: a key is answered quickly",
+      ok, "%.1f s" % (time.monotonic() - t0))
+check("zoom 32, pointer size 8: the magnifier is still running", big.poll() is None)
+shot("17-zoom32-pointer8")
+mag("--quit").wait(timeout=10)
+try:
+    big.wait(timeout=8)
+except subprocess.TimeoutExpired:
+    big.kill()
+
 failed = [n for n, ok in results if not ok]
 print("\n%d checks, %d failed" % (len(results), len(failed)))
 sys.exit(1 if failed else 0)

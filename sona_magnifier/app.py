@@ -113,16 +113,17 @@ class App(Gtk.Application):
             # The chosen pointer works whether the magnifier is on or off.
             self.pointer.update()
             self._update_tracking()
-            self._update_autostart()
+            # The log in file is written only when a setting changes, never
+            # here: switched off in Startup programs, it must stay off.
             if opts.get("login"):
                 # Started at log in: maybe only to draw the chosen pointer.
-                if self.settings["start_at_login"] and self.settings["on_at_start"]:
-                    self.turn_on(say=False)
+                if self.settings["start_at_login"]:
+                    self.turn_on(say=False, at_start=True)
             elif opts.get("background"):
                 if self.settings["on_at_start"]:
-                    self.turn_on(say=False)
+                    self.turn_on(say=False, at_start=True)
             elif not any(a in opts for a in ACTIONS):
-                self.turn_on(say=False)
+                self.turn_on(say=False, at_start=True)
         quiet = opts.get("background") or opts.get("login")
         acted = False
         for action in ACTIONS:
@@ -151,18 +152,20 @@ class App(Gtk.Application):
         elif action == "view":
             mode = "lens" if s["mode"] == "fullscreen" else "fullscreen"
             s.set("mode", mode)
-            if not m.active:
-                self.turn_on(say=False)
+            if not m.active and not self.turn_on(say=False):
+                return
             self.tell("Lens" if mode == "lens" else "Full screen")
         elif action == "invert":
             s.set("invert", not s["invert"])
-            self._colors_need_view()
+            if not self._colors_need_view():
+                return
             self.tell("Inverted colors on" if s["invert"] else "Inverted colors off")
         elif action == "next-colors":
             ids = filters.SCHEME_IDS
             i = ids.index(s["color_scheme"]) if s["color_scheme"] in ids else 0
             s.set("color_scheme", ids[(i + 1) % len(ids)])
-            self._colors_need_view()
+            if not self._colors_need_view():
+                return
             self.tell(filters.SCHEME_NAMES[s["color_scheme"]])
         elif action == "speak":
             if self.speaker.speaking:
@@ -180,8 +183,8 @@ class App(Gtk.Application):
             s.set("lens_height", h)
             if s["mode"] != "lens":
                 s.set("mode", "lens")
-            if not m.active:
-                self.turn_on(say=False)
+            if not m.active and not self.turn_on(say=False):
+                return
             self.tell("Lens %d by %d" % (w, h))
         elif action == "next-pointer":
             ids = pointer.STYLE_IDS
@@ -201,29 +204,36 @@ class App(Gtk.Application):
     def _colors_need_view(self):
         # At zoom 1 the full-screen view recolors the whole screen. Colors
         # only show while the magnifier is on.
+        # False if it could not start (that was said).
         if not self.magnifier.active:
-            self.turn_on(say=False)
+            return self.turn_on(say=False)
+        return True
 
     def set_zoom(self, z):
         z = clamp_zoom(z)
         self.settings.set("zoom", z)
-        if not self.magnifier.active:
-            self.turn_on(say=False)
+        if not self.magnifier.active and not self.turn_on(say=False):
+            return
         self.tell("Zoom " + zoom_words(z))
 
-    def turn_on(self, say=True):
+    def turn_on(self, say=True, at_start=False):
+        """say: also say "Magnifier on". A failure is always said, except
+        at_start (started at log in): never speak over the login."""
         ok = self.magnifier.start()
         if not ok:
             text = "The magnifier could not start: %s" % self.magnifier.error
-            if say:
-                self.tell(text)
-            else:
-                # Started with the desktop: never speak over the login.
+            if at_start:
                 print(text, file=sys.stderr)
+            else:
+                self.tell(text)
+            self._update_tracking()
+            self._sync_window()
+            return False
         elif say:
             self.tell("Magnifier on, zoom " + zoom_words(self.settings["zoom"]))
         self._update_tracking()
         self._sync_window()
+        return True
 
     def turn_off(self, say=True):
         self.magnifier.stop()
@@ -298,22 +308,24 @@ class App(Gtk.Application):
             self._update_tracking()
         elif key.startswith("speech_"):
             self.speaker.apply_voice()
-        elif key == "start_at_login" or key in pointer.SETTINGS_KEYS:
-            self._update_autostart()
+        elif key == "start_at_login":
+            self._update_autostart(asked=True)
+        elif key in pointer.SETTINGS_KEYS:
+            self._update_autostart(asked=False)
 
-    def _update_autostart(self):
+    def _update_autostart(self, asked):
         """Start at log in when the person asked for it, or when they chose
         a pointer other than the normal one (so it is there after log in,
-        even with the magnifier off)."""
+        even with the magnifier off). Only called when one of those
+        settings changes. asked: the log in setting itself was changed, so
+        the file is written anew (turned on again if it was switched off in
+        Startup programs). A pointer change only adds a missing file and
+        never undoes a Startup programs switch."""
         path = autostart_path()
         wanted = self.settings["start_at_login"] or pointer.custom_active(self.settings)
         try:
             if wanted:
-                current = None
-                if os.path.exists(path):
-                    with open(path, encoding="utf-8") as f:
-                        current = f.read()
-                if current != AUTOSTART:
+                if asked or not os.path.exists(path):
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(AUTOSTART)

@@ -169,16 +169,36 @@ class Speaker:
 def to_reader(text):
     """Hands the text to the screen reader to say in its own voice: Linda's
     agentSpeech add-on or Orca's sona_agent_speech extension, the way Sona's
-    own notices do (sona-notify). False if no screen reader took it."""
+    own notices do (sona-notify). False if no screen reader took it.
+
+    "status" replaces what the reader is saying, so quick key presses do
+    not pile up ("Zoom 3 times, Zoom 3.5 times, ..."). A reader from
+    before "status" refuses it; then it goes as an "alert"."""
+    for kind in ("status", "alert"):
+        answer = _send(kind, text)
+        if answer is None:
+            return False        # no reader listening
+        if answer:
+            return True
+    return False
+
+
+def _send(kind, text):
+    """True: taken. False: refused. None: nobody listens."""
     folder = os.environ.get("XDG_RUNTIME_DIR")
     if not folder:
-        return False
-    request = json.dumps({"kind": "alert", "text": text, "source": "Sona Magnifier",
+        return None
+    request = json.dumps({"kind": kind, "text": text, "source": "Sona Magnifier",
                           "pids": []}).encode() + b"\n"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(1.0)
-            s.connect(os.path.join(folder, "sona-agent-speech.sock"))
+        s.connect(os.path.join(folder, "sona-agent-speech.sock"))
+    except OSError:
+        s.close()
+        return None
+    try:
+        with s:
             s.sendall(request)
             return s.recv(16) == b"ok\n"
     except OSError:
