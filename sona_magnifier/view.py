@@ -9,6 +9,8 @@ import sys
 import time
 
 import cairo
+
+from .focusbox import draw_focus_box, focus_box_rect
 from gi.repository import Gdk, GLib, Gtk
 
 from . import filters
@@ -125,6 +127,7 @@ class Magnifier:
         self.last_pointer = None
         self.focus_point = None
         self.focus_pending = False
+        self.focus_rect = None          # (x, y, width, height) on the screen
         self.poi = None                 # the point the view shows
         self.edge_origin = None         # for "move at the edge" tracking
         self.frame = None               # (surface, array, gx, gy, gw, gh)
@@ -201,7 +204,18 @@ class Magnifier:
 
     # ----- following focus -----
 
-    def focus_moved(self, x, y, kind):
+    def focus_moved(self, x, y, kind, rect=None):
+        """The keyboard focus (or the text cursor) moved. The view follows
+        it when that is chosen; the focus box, when chosen, goes to the
+        focused thing either way."""
+        if kind == "focus" and rect is not None:
+            self.focus_rect = rect
+            if self.s["focus_box"]:
+                self.force = True
+        if kind == "focus" and not self.s["follow_focus"]:
+            return
+        if kind == "caret" and not self.s["follow_caret"]:
+            return
         self.focus_point = (x, y)
         self.focus_pending = True
 
@@ -432,6 +446,8 @@ class Magnifier:
                 cr.scale(f, f)
                 parts.draw(cr, 0, 0, light_background=light)
                 cr.restore()
+        if self.s["focus_box"] and self.focus_rect is not None:
+            draw_focus_box(cr, focus_box_rect(self.focus_rect, sx, sy, z))
         if self.s["mode"] == "lens":
             cr.set_line_width(6)
             cr.set_source_rgb(1.0, 0.85, 0.0)

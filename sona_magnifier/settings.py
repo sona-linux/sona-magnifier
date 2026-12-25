@@ -28,6 +28,8 @@ DEFAULTS = {
     "follow_mouse": True,
     "follow_focus": True,
     "follow_caret": True,
+    # A yellow and black box around the keyboard focus, in the magnified view.
+    "focus_box": False,
     # Speech
     "speak_changes": True,
     "auto_speak_selection": False,
