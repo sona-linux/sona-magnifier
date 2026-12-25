@@ -304,7 +304,7 @@ class App(Gtk.Application):
                 self.keys.start()
             else:
                 self.keys.stop()
-        elif key in ("follow_focus", "follow_caret"):
+        elif key in ("follow_focus", "follow_caret", "focus_box"):
             self._update_tracking()
         elif key.startswith("speech_"):
             self.speaker.apply_voice()
@@ -336,7 +336,8 @@ class App(Gtk.Application):
 
     def _update_tracking(self):
         on = self.magnifier.active
-        self.tracker.set_events(on and self.settings["follow_focus"],
+        self.tracker.set_events(on and (self.settings["follow_focus"]
+                                        or self.settings["focus_box"]),
                                 on and self.settings["follow_caret"])
 
     def _sync_window(self):

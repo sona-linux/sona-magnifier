@@ -16,7 +16,10 @@ WHAT IT DOES
   changed too. In full screen at zoom 1, the colors change the whole
   screen without magnifying it.
 - Following: the view follows the mouse pointer, the keyboard focus, and
-  the text cursor while you type. Each can be turned off.
+  the text cursor while you type. Each can be turned off. "Draw a box
+  around the keyboard focus" (off unless chosen) draws a thick yellow
+  and black box around what has the keyboard, in the magnified view, so
+  it is easy to find.
 - Reading aloud: reads the highlighted text with the voice, speed, pitch
   and volume you choose. It can read text as soon as you highlight it.
   If nothing is highlighted, it can read the text you copied instead.

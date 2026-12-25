@@ -83,7 +83,7 @@ class FocusTracker:
                 # middle of small ones (a button).
                 x = r.x + min(r.width, 300) // 2
                 y = r.y + min(r.height, 200) // 2
-                self.on_point(x, y, "focus")
+                self.on_point(x, y, "focus", (r.x, r.y, r.width, r.height))
             elif event.type.startswith("object:text-caret-moved"):
                 text = src.get_text_iface()
                 if text is None:

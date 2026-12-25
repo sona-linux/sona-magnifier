@@ -244,6 +244,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._check(grid, "Follow the _mouse pointer", "follow_mouse")
         self._check(grid, "Follow the _keyboard focus", "follow_focus")
         self._check(grid, "Follow the _text cursor while typing", "follow_caret")
+        self._check(grid, "Draw a _box around the keyboard focus", "focus_box")
         self._note(grid, "Following the keyboard uses the accessibility bus, as "
                    "screen readers do. It works with or without a screen reader.")
         return page
