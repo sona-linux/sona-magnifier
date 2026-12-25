@@ -12,8 +12,10 @@ WHAT IT DOES
 - Zoom from 1 to 32 times, in steps you choose (0.25, 0.5, 1 or 2).
 - Colors: invert colors, grayscale, and high contrast schemes: black on
   white, white on black, yellow on black, black on yellow, yellow on
-  blue, white on blue, green on black. Contrast and brightness can be
-  changed too. In full screen at zoom 1, the colors change the whole
+  blue, white on blue, green on black. For color blindness: red and
+  green (green weak, or red weak) and blue and yellow, which move the
+  colors you can't tell apart into ones you can. Contrast and brightness
+  can be changed too. In full screen at zoom 1, the colors change the whole
   screen without magnifying it.
 - Following: the view follows the mouse pointer, the keyboard focus, and
   the text cursor while you type. Each can be turned off. "Draw a box
