@@ -1,4 +1,5 @@
-"""Color filters: invert, grayscale, high contrast color schemes.
+"""Color filters: invert, grayscale, high contrast color schemes, and
+corrections for color blindness.
 
 Pictures are numpy arrays of shape (height, width, 4) in the X server's
 byte order: blue, green, red, unused. Every filter is made of lookup
@@ -20,6 +21,11 @@ SCHEMES = [
     ("yellow_on_blue", "Yellow on blue", (255, 255, 0), (0, 0, 140)),
     ("white_on_blue", "White on blue", (255, 255, 255), (0, 0, 140)),
     ("green_on_black", "Green on black", (0, 255, 0), (0, 0, 0)),
+    # For color blindness: the colors moved so that the ones a person
+    # can't tell apart look different (see MATRICES below).
+    ("deuteranopia", "Color blindness, red and green, green weak", None, None),
+    ("protanopia", "Color blindness, red and green, red weak", None, None),
+    ("tritanopia", "Color blindness, blue and yellow", None, None),
 ]
 
 SCHEME_IDS = [s[0] for s in SCHEMES]
@@ -29,6 +35,32 @@ HIGH_CONTRAST_BOOST = {"black_on_white": 60, "white_on_black": 60,
                        "yellow_on_black": 50, "black_on_yellow": 50,
                        "yellow_on_blue": 50, "white_on_blue": 50,
                        "green_on_black": 50}
+
+
+def _correction(simulation, shift):
+    """The color-blindness correction (Fidaner, Lin and Ozguven's
+    daltonization): what the person can't see (the picture minus how it
+    looks to them, Machado, Oliveira and Fernandes, 2009, full strength) is
+    moved into colors they can see. In red, green, blue order."""
+    s = np.array(simulation, dtype=np.float64)
+    e = np.array(shift, dtype=np.float64)
+    return np.eye(3) + e @ (np.eye(3) - s)
+
+
+# Red, green and blue (rows) from red, green and blue (columns).
+_RED_GREEN_SHIFT = [[0, 0, 0], [0.7, 1, 0], [0.7, 0, 1]]
+_BLUE_YELLOW_SHIFT = [[1, 0, 0.7], [0, 1, 0.7], [0, 0, 0]]
+MATRICES = {
+    "deuteranopia": _correction([[0.367322, 0.860646, -0.227968],
+                                 [0.280085, 0.672501, 0.047413],
+                                 [-0.011820, 0.042940, 0.968881]], _RED_GREEN_SHIFT),
+    "protanopia": _correction([[0.152286, 1.052583, -0.204868],
+                               [0.114503, 0.786281, 0.099216],
+                               [-0.003882, -0.048116, 1.051998]], _RED_GREEN_SHIFT),
+    "tritanopia": _correction([[1.255528, -0.076749, -0.178779],
+                               [-0.078411, 0.930809, 0.147602],
+                               [0.004733, 0.691367, 0.303900]], _BLUE_YELLOW_SHIFT),
+}
 
 
 def _curve(contrast, brightness):
@@ -67,6 +99,18 @@ class ColorFilter:
             self.pair_lut = (lut[v & 255] | (lut[v >> 8] << 8)).astype(np.uint16)
             self.color_luts = None
             return
+        if self.scheme in MATRICES:
+            # Each color out is a sum of the three in, each through its own
+            # table (contrast, brightness and invert first).
+            curve = _curve(self.contrast, self.brightness)
+            if self.invert:
+                curve = curve[::-1]
+            m = MATRICES[self.scheme]
+            self.matrix_luts = [[np.round(m[c][k] * curve).astype(np.int32) for k in range(3)]
+                                for c in range(3)]
+            self.channel_lut = self.color_luts = None
+            return
+        self.matrix_luts = None
         fg, bg = next((s[2], s[3]) for s in SCHEMES if s[0] == self.scheme)
         contrast = self.contrast + HIGH_CONTRAST_BOOST.get(self.scheme, 0)
         light = _curve(contrast, self.brightness) / 255.0   # 0 dark, 1 light
@@ -90,6 +134,13 @@ class ColorFilter:
         if self.plain_invert:
             words = img.view(np.uint32)
             np.bitwise_xor(words, np.uint32(0x00FFFFFF), out=words)
+            return img
+        if getattr(self, "matrix_luts", None) is not None:
+            b, g, r = img[..., 0], img[..., 1], img[..., 2]
+            t = self.matrix_luts
+            out = [np.clip(t[c][0][r] + t[c][1][g] + t[c][2][b], 0, 255).astype(np.uint8)
+                   for c in range(3)]
+            img[..., 2], img[..., 1], img[..., 0] = out
             return img
         if self.color_luts is None:
             pairs = img.view(np.uint16)
