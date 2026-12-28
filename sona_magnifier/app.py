@@ -2,7 +2,6 @@
 
 import os
 import sys
-import time
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -91,13 +90,13 @@ class App(Gtk.Application):
         Gtk.Application.do_startup(self)
         self.settings = Settings()
         self.speaker = Speaker(self.settings)
-        self.screen = SharedScreen()
+        self.screen = SharedScreen(self.settings)
         self.magnifier = Magnifier(self.settings, self.screen)
         self.pointer = pointer.PointerOverlay(self.settings, self.screen, self.magnifier)
         self.keys = hotkeys.Hotkeys(lambda action: self.run_action(action, from_key=True))
         self.tracker = FocusTracker(
             self.magnifier.focus_moved,
-            quiet=lambda: time.monotonic() - self.keys.last_activity < 0.6)
+            quiet=lambda when: abs(when - self.keys.last_activity) < 0.6)
         self.settings.listeners.append(self._setting_changed)
         primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
         primary.connect("owner-change", self._selection_changed)

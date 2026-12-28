@@ -181,11 +181,13 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._combo(grid, "Full screen _tracking", "tracking", TRACKING_OPTIONS)
         self._check(grid, "_Smooth the edges of magnified text", "smooth")
         self._check(grid, "Show the _pointer in the magnifier", "show_pointer")
-        self._spin(grid, "_Updates per second", "frame_rate", 5, 60, 5)
+        self._spin(grid, "Most _updates per second", "frame_rate", 5, 240, 5)
         self._note(grid, "Full screen magnifies the whole screen. The lens is a "
                    "magnifying glass around the pointer. Super+Alt+V switches "
                    "between them. Super+Alt+Left and Right Bracket change the "
-                   "lens size.")
+                   "lens size. The magnifier only updates when something moves "
+                   "or changes. More updates per second look smoother. Fewer "
+                   "keep the computer cooler.")
         return page
 
     def _zoom_step(self, grid):

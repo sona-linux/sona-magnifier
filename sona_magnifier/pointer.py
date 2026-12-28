@@ -11,12 +11,16 @@ lets every click through. Inside the magnified view, the view draws the
 same pointer, magnified.
 """
 
+import collections
 import math
 import time
 
 import cairo
 import numpy as np
-from gi.repository import Gdk, GLib, Gtk
+from Xlib import X
+from Xlib.ext import shape
+
+from .render import OVER, DirectWindow, cut, meet
 
 STYLES = [
     ("system", "Normal pointer"),
@@ -45,6 +49,13 @@ COLOR_RGB = {c[0]: c[2] for c in COLORS}
 
 SIZE_MIN, SIZE_MAX = 1.0, 8.0
 
+# A pointer is worked out at most so many times its own size, and at most so
+# big (pixels): more would show nothing new, and a new shape must be ready
+# within a few milliseconds. The X server makes it bigger when needed, but not
+# bigger than SHOWN_MAX.
+WORKED_OUT_TIMES, WORKED_OUT_MAX = 8.0, 320
+SHOWN_MAX = 2048
+
 
 def custom_active(s):
     """Is the pointer anything other than the normal one?"""
@@ -60,54 +71,80 @@ def is_light(img):
     return float(lum.mean()) >= 128
 
 
-def _dilate(m, r):
-    """Grow a 0..1 mask by r pixels (a rounded shape: cross and square
-    steps in turn)."""
-    for i in range(int(r)):
+def _spread(m, steps, axes):
+    """The brightest of each pixel and the ones step to each side of it, for
+    each step in turn. axes: along rows and columns at once (0, 1), or one."""
+    for k in steps:
         out = m.copy()
-        np.maximum(out[1:], m[:-1], out=out[1:])
-        np.maximum(out[:-1], m[1:], out=out[:-1])
-        if i % 2:
-            m2 = out.copy()
-            np.maximum(out[:, 1:], m2[:, :-1], out=out[:, 1:])
-            np.maximum(out[:, :-1], m2[:, 1:], out=out[:, :-1])
-        else:
-            np.maximum(out[:, 1:], m[:, :-1], out=out[:, 1:])
-            np.maximum(out[:, :-1], m[:, 1:], out=out[:, :-1])
+        if 0 in axes:
+            np.maximum(out[k:], m[:-k], out=out[k:])
+            np.maximum(out[:-k], m[k:], out=out[:-k])
+        if 1 in axes:
+            np.maximum(out[:, k:], m[:, :-k], out=out[:, k:])
+            np.maximum(out[:, :-k], m[:, k:], out=out[:, :-k])
         m = out
     return m
 
 
-def _surface(rgba):
-    """A float (h, w, 4) premultiplied red, green, blue, alpha array as a
-    cairo ARGB32 surface (and the array that holds its pixels)."""
-    h, w = rgba.shape[:2]
-    buf = np.empty((h, w, 4), np.uint8)
-    buf[..., 0] = np.clip(rgba[..., 2] * 255 + 0.5, 0, 255)
-    buf[..., 1] = np.clip(rgba[..., 1] * 255 + 0.5, 0, 255)
-    buf[..., 2] = np.clip(rgba[..., 0] * 255 + 0.5, 0, 255)
-    buf[..., 3] = np.clip(rgba[..., 3] * 255 + 0.5, 0, 255)
-    surf = cairo.ImageSurface.create_for_data(memoryview(buf), cairo.FORMAT_ARGB32, w, h, w * 4)
-    return surf, buf
+def _dilate(m, r):
+    """Grow a mask by r pixels, into a rounded shape: a cross and a square
+    step in turn, r steps in all. The same shape comes from all the crosses
+    together (a diamond) and all the squares together (a square), and those
+    can be done in a few big steps instead of many small ones."""
+    r = int(r)
+    squares, crosses = r // 2, r - r // 2
+    steps, done = [], 0
+    while done < crosses:               # a diamond can double each time
+        k = min(max(1, done), crosses - done)
+        steps.append(k)
+        done += k
+    m = _spread(m, steps, (0, 1))
+    steps, done = [], 0
+    while done < squares:               # a line can grow to three times
+        k = min(2 * done + 1, squares - done)
+        steps.append(k)
+        done += k
+    m = _spread(m, steps, (0,))
+    return _spread(m, steps, (1,))
 
 
-def _layer(color, alpha):
-    out = np.empty(alpha.shape + (4,), np.float32)
-    for c in range(3):
-        out[..., c] = color[c] * alpha
-    out[..., 3] = alpha
-    return out
+def _sheet(w, h, kind=cairo.FORMAT_ARGB32):
+    """An empty cairo picture, and its pixels as an array: blue, green, red
+    and alpha, as the X server wants them. With FORMAT_A8 it has only alpha."""
+    s = cairo.ImageSurface(kind, w, h)
+    line = s.get_stride()
+    if kind == cairo.FORMAT_A8:
+        return s, np.ndarray((h, line), np.uint8, s.get_data())[:, :w]
+    return s, np.ndarray((h, line // 4, 4), np.uint8, s.get_data())[:, :w]
 
 
-def _over(top, bottom):
-    return top + bottom * (1.0 - top[..., 3:4])
+def _bigger(pointer, scale, pad, w, h):
+    """The program's own pointer, made bigger, with room around it. As _sheet."""
+    s, pixels = _sheet(w, h)
+    cr = cairo.Context(s)
+    cr.translate(pad, pad)
+    cr.scale(scale, scale)
+    cr.set_source_surface(pointer, 0, 0)
+    cr.get_source().set_filter(cairo.FILTER_GOOD if scale < 3 else cairo.FILTER_BILINEAR)
+    cr.paint()
+    s.flush()
+    return s, pixels
+
+
+# How solid each pixel of a pointer is, without the cursor theme's soft
+# shadow: grown into an outline or filled with a color it would be a gray haze.
+NO_SHADOW = np.clip((np.arange(256) / 255 - 0.35) / 0.3 * 255 + 0.5, 0, 255).astype(np.uint8)
 
 
 class Parts:
-    """A pointer made ready for drawing at one size."""
+    """A pointer worked out at one size: its pictures, as arrays."""
 
     def __init__(self, cursor, scale, s):
-        w0, h0, xhot, yhot, pixels = cursor
+        w0, h0, xhot, yhot, pixels = cursor[:5]
+        longest = max(w0, h0)
+        shown = min(scale, max(1.0, SHOWN_MAX / longest))
+        scale = min(shown, WORKED_OUT_TIMES, max(1.0, WORKED_OUT_MAX / longest))
+        self.stretch = shown / scale    # how much bigger the X server makes it
         style = s["pointer_style"] if s["pointer_style"] in STYLE_NAMES else "system"
         self.style = style
         outline = 0.0
@@ -122,122 +159,191 @@ class Parts:
         self.w, self.h = W, H
         self.hx, self.hy = pad + xhot * scale, pad + yhot * scale
 
-        # The program's pointer, made bigger.
         src_buf = np.ascontiguousarray(pixels.astype(np.uint32))
         src = cairo.ImageSurface.create_for_data(
             memoryview(src_buf.view(np.uint8)), cairo.FORMAT_ARGB32, w0, h0, w0 * 4)
-        big = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
-        cr = cairo.Context(big)
-        cr.translate(pad, pad)
-        cr.scale(scale, scale)
-        cr.set_source_surface(src, 0, 0)
-        cr.get_source().set_filter(cairo.FILTER_GOOD if scale < 3 else cairo.FILTER_BILINEAR)
-        cr.paint()
-        big.flush()
-        stride = big.get_stride()
-        raw = np.ndarray((H, stride // 4, 4), np.uint8, big.get_data())[:, :W].astype(np.float32) / 255
-        # raw is B, G, R, A (premultiplied); make it R, G, B, A.
-        own = raw[..., [2, 1, 0, 3]]
+        own, own_pixels = _bigger(src, scale, pad, W, H)
+        self.inside = None                          # where it inverts, as big as shown
         if style == "system":
-            a = own[..., 3]
-        else:
-            # Leave out the cursor theme's soft shadow: grown into an
-            # outline or filled with a color it would be a gray haze.
-            a = np.clip((own[..., 3] - 0.35) / 0.3, 0.0, 1.0)
-            own = own * a[..., None]
-        ring = _dilate(a, r) if r else np.zeros_like(a)
-        ring_rgb = COLOR_RGB.get(s["pointer_outline_color"], (0, 0, 0))
-        fill_rgb = COLOR_RGB.get(s["pointer_color"], (1, 1, 0))
+            self.pictures = [own_pixels]
+            self.solid = own_pixels[..., 3] > 2     # where it has any color
+            return
 
-        self.union = np.maximum(a, ring)
-        self.keep = []           # arrays that hold surface pixels
+        # Its shape, and that shape grown into an outline.
+        shape_, a = _sheet(W, H, cairo.FORMAT_A8)
+        a[:] = NO_SHADOW[own_pixels[..., 3]]
+        shape_.mark_dirty()
+        grown, ring = _sheet(W, H, cairo.FORMAT_A8)
+        if r:
+            ring[:] = _dilate(a, r)
+        grown.mark_dirty()
+        self.solid = np.maximum(a, ring) > 2
+        if style == "invert":
+            # A very big one in blocks of up to 4 pixels: nobody sees that, and
+            # it is ready much sooner.
+            k = self.stretch
+            w, h = int(W * k), int(H * k)
+            n = max(w, h) // 640 + 1
+            block = _bigger(src, shown / n, pad * k / n, w // n + 1, h // n + 1)[1][..., 3] > 127
+            self.inside = block.repeat(n, 0).repeat(n, 1)[:h, :w]
+
+        def drawn(outer, inner):
+            """The outline in one color, and over it the pointer in another
+            one, or (None) in its own. An inverting pointer is a hole there."""
+            picture, its_pixels = _sheet(W, H)
+            cr = cairo.Context(picture)
+            cr.set_source_rgb(*outer)
+            cr.mask_surface(grown, 0, 0)
+            if inner is None:
+                cr.set_source_surface(own, 0, 0)
+            else:
+                cr.set_source_rgb(*inner)
+            if style == "invert":
+                cr.set_operator(cairo.OPERATOR_DEST_OUT)
+            cr.mask_surface(shape_, 0, 0)
+            picture.flush()
+            return its_pixels
+
+        black, white = (0, 0, 0), (1, 1, 1)
+        outer = COLOR_RGB.get(s["pointer_outline_color"], black)
         if style == "contrast":
-            dark = _over(_layer((0, 0, 0), a), _layer((1, 1, 1), ring))
-            light = _over(_layer((1, 1, 1), a), _layer((0, 0, 0), ring))
-            self.dark, b1 = _surface(dark)        # for light backgrounds
-            self.light, b2 = _surface(light)      # for dark backgrounds
-            self.keep += [b1, b2]
-        elif style == "invert":
-            ring_only = _layer(ring_rgb, ring * (1.0 - a))
-            self.ring, b1 = _surface(ring_only)
-            stride8 = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_A8, W)
-            mbuf = np.zeros((H, stride8), np.uint8)
-            mbuf[:, :W] = np.clip(a * 255 + 0.5, 0, 255)
-            self.mask = cairo.ImageSurface.create_for_data(
-                memoryview(mbuf), cairo.FORMAT_A8, W, H, stride8)
-            self.keep += [b1, mbuf]
+            # For light backgrounds, and for dark ones.
+            self.pictures = [drawn(white, black), drawn(black, white)]
+        elif style == "outline":
+            self.pictures = [drawn(outer, None)]
         else:
-            inner = _layer(fill_rgb, a) if style == "color" else own
-            img = _over(inner, _layer(ring_rgb, ring)) if r else inner
-            self.static, b1 = _surface(img)
-            self.keep.append(b1)
-        self.keep.append(big)
+            self.pictures = [drawn(outer, COLOR_RGB.get(s["pointer_color"], (1, 1, 0)))]
 
-    def draw(self, cr, x, y, light_background=True):
-        """Draw with the hot spot at x, y (device pixels)."""
-        ox, oy = x - self.hx, y - self.hy
-        if self.style == "invert":
-            cr.set_source_surface(self.ring, ox, oy)
-            cr.paint()
-            cr.save()
-            cr.set_operator(cairo.OPERATOR_DIFFERENCE)
-            cr.set_source_rgb(1, 1, 1)
-            cr.mask_surface(self.mask, ox, oy)
-            cr.restore()
-        elif self.style == "contrast":
-            cr.set_source_surface(self.dark if light_background else self.light, ox, oy)
-            cr.paint()
+
+class ReadyPointer:
+    """A pointer on the X server, ready to be drawn again and again."""
+
+    def __init__(self, render, parts):
+        self.render = render
+        self.style, self.w, self.h = parts.style, parts.w, parts.h
+        self.hx, self.hy, self.stretch = parts.hx, parts.hy, parts.stretch
+        self.solid = parts.solid
+        self.used = 0.0
+        self.pictures = []
+        root = render.x.screen().root
+        for pixels in parts.pictures:
+            pixmap = root.create_pixmap(self.w, self.h, 32)
+            gc = pixmap.create_gc()
+            render.upload(pixmap, gc, 32, pixels)
+            gc.free()
+            self.pictures.append((pixmap, render.picture(pixmap.id, render.argb)))
+        if self.stretch != 1.0:
+            for _, pic in self.pictures:
+                render.smooth(pic, True)
+        self.inside = self.inside_gc = self.canvas_depth = None
+        if parts.inside is not None:
+            self.inside = render.bitmap(parts.inside)
+
+    def _corner(self, x, y):
+        left, top = x - self.hx * self.stretch, y - self.hy * self.stretch
+        if self.stretch == 1.0:
+            left, top = int(round(left)), int(round(top))
+        return left, top
+
+    def box(self, x, y):
+        """The box it is drawn in, with the hot spot at x, y."""
+        left, top = self._corner(x, y)
+        x0, y0 = int(math.floor(left)), int(math.floor(top))
+        return (x0, y0, int(math.ceil(left + self.w * self.stretch)) - x0,
+                int(math.ceil(top + self.h * self.stretch)) - y0)
+
+    def shape(self):
+        """Where it has any color, as an array just as big as box says."""
+        f = self.stretch
+        if f == 1.0:
+            return self.solid
+        left, top = self._corner(0, 0)
+        x0, y0, w, h = self.box(0, 0)
+        xs = ((np.arange(w) + 0.5 + x0 - left) / f).astype(int).clip(0, self.w - 1)
+        ys = ((np.arange(h) + 0.5 + y0 - top) / f).astype(int).clip(0, self.h - 1)
+        # (Made bigger, its edge is soft, and goes a little further.)
+        return _spread(self.solid, [1], (0, 1))[ys][:, xs]
+
+    def draw(self, canvas, x, y, light_background=True):
+        """Draw with the hot spot at x, y."""
+        f = self.stretch
+        left, top = self._corner(x, y)
+        box = meet(self.box(x, y), (0, 0, canvas.w, canvas.h))
+        if box is None:
+            return
+        x0, y0, w, h = box
+        which = 1 if self.style == "contrast" and not light_background else 0
+        pic = self.pictures[which][1]
+        if f == 1.0:
+            sx, sy = x0 - left, y0 - top
         else:
-            cr.set_source_surface(self.static, ox, oy)
-            cr.paint()
+            self.render.transform(pic, 1 / f, -left / f, -top / f)
+            sx, sy = x0, y0
+        self.render.composite(OVER, pic, canvas.pic, sx, sy, x0, y0, w, h)
+        if self.inside is not None:
+            if self.canvas_depth != canvas.depth:
+                self._free_gc()
+                self.inside_gc = canvas.pixmap.create_gc(
+                    function=X.GXinvert, plane_mask=0xFFFFFF, clip_mask=self.inside)
+                self.canvas_depth = canvas.depth
+            left, top = int(round(left)), int(round(top))
+            self.inside_gc.change(clip_x_origin=left, clip_y_origin=top)
+            canvas.pixmap.fill_rectangle(self.inside_gc, x0, y0, w, h)
 
-    def shape_region(self):
-        """Where this pointer has any color, as a cairo region."""
-        mask = (self.union > 0.01).astype(np.uint8) * 255
-        W, H = self.w, self.h
-        buf = np.zeros((H, W, 4), np.uint8)
-        buf[..., 3] = mask
-        surf = cairo.ImageSurface.create_for_data(memoryview(buf), cairo.FORMAT_ARGB32, W, H, W * 4)
-        return Gdk.cairo_region_create_from_surface(surf)
+    def _free_gc(self):
+        if self.inside_gc is not None:
+            self.inside_gc.free()
+            self.inside_gc = None
+
+    def free(self):
+        for pixmap, pic in self.pictures:
+            self.render.free(pic)
+            pixmap.free()
+        self.pictures = []
+        self._free_gc()
+        if self.inside is not None:
+            self.inside.free()
+            self.inside = None
 
 
 SETTINGS_KEYS = ("pointer_style", "pointer_size", "pointer_color",
                  "pointer_outline_color", "pointer_outline_width")
 
 
-_lock_seen = {}
+class PointerPictures:
+    """Works out each pointer shape once, and keeps it. Programs change the
+    pointer all the time, and the busy pointer that turns while a program
+    starts changes up to 60 times a second."""
 
+    KEEP = 80                   # shapes
+    UNUSED = 60.0               # seconds until one is let go
 
-def screen_locked(cap):
-    """Is a window that is not ours, with no window manager (a screen
-    lock), on top and covering the screen? Looked at four times a second."""
-    now = time.monotonic()
-    seen = _lock_seen.get(id(cap))
-    if seen is not None and now - seen[0] < 0.25:
-        return seen[1]
-    top = cap.top_window(exclude=cap.exclude)
-    info = cap.windows.get(top)
-    locked = bool(info is not None and info.override and cap.covers_screen(top))
-    _lock_seen[id(cap)] = (now, locked)
-    return locked
-
-
-class PartsCache:
-    """Builds a pointer again only when its picture, size or style changed."""
-
-    def __init__(self, settings):
+    def __init__(self, settings, render):
         self.s = settings
-        self.key = None
-        self.parts = None
+        self.render = render
+        self.ready = collections.OrderedDict()
 
-    def get(self, cursor, cursor_serial, scale):
+    def get(self, cursor, scale):
         if cursor is None:
             return None
-        key = (cursor_serial, round(scale, 3)) + tuple(self.s[k] for k in SETTINGS_KEYS)
-        if key != self.key:
-            self.parts = Parts(cursor, scale, self.s)
-            self.key = key
-        return self.parts
+        key = (cursor.serial, round(scale, 3)) + tuple(self.s[k] for k in SETTINGS_KEYS)
+        found = self.ready.get(key)
+        now = time.monotonic()
+        if found is None:
+            found = self.ready[key] = ReadyPointer(self.render, Parts(cursor, scale, self.s))
+            while len(self.ready) > self.KEEP:
+                self.ready.popitem(last=False)[1].free()
+        self.ready.move_to_end(key)
+        found.used = now
+        oldest = next(iter(self.ready.values()))
+        if now - oldest.used > self.UNUSED:
+            self.ready.popitem(last=False)[1].free()
+        return found
+
+    def free(self):
+        for found in self.ready.values():
+            found.free()
+        self.ready.clear()
 
 
 class PointerOverlay:
@@ -249,15 +355,11 @@ class PointerOverlay:
         self.magnifier = magnifier
         self.cap = None
         self.win = None
-        self.area = None
-        self.timer = None
-        self.cache = PartsCache(settings)
-        self.cursor = None
-        self.cursor_seen = 0
-        self.last = None            # (x, y, serial, parts) last drawn
-        self.image = None           # what the window shows: (surface, array)
+        self.pictures = None
+        self.error = None
+        self.last = None            # what was drawn: (x, y, pointer, on which view)
+        self.seen = 0
         self.shaped_for = None
-        self.last_raise = 0.0
         settings.listeners.append(self._setting_changed)
 
     @property
@@ -274,139 +376,83 @@ class PointerOverlay:
     def start(self):
         if self.cap is not None:
             return
-        self.cap = self.screen.acquire("pointer")
+        self.cap = self.screen.acquire("pointer", self._turn)
         if self.cap is None:
             return
-        self.win = _make_window()
-        self.area = Gtk.DrawingArea()
-        self.area.connect("draw", self._draw)
-        self.win.add(self.area)
-        self.win.realize()
+        self.win = DirectWindow(self.cap, "Sona Magnifier pointer", alpha=True)
+        self.cap.set_ours("pointer", {self.win.id})
+        self.pictures = PointerPictures(self.s, self.cap.render)
         self.last = None
-        self.cursor_seen = 0
         self.shaped_for = None
-        self.timer = GLib.timeout_add(16, self._tick)
 
     def stop(self):
-        if self.cap is None:
+        cap, self.cap = self.cap, None
+        if cap is None:
             return
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
-        if self.win is not None:
-            self.win.destroy()
-            self.win = self.area = None
+        try:
+            self.pictures.free()
+            self.win.close()
+        except Exception:
+            pass                    # the X server is gone already
+        self.win = self.pictures = None
         self.screen.release("pointer")
-        self.cap = None
-        self.image = None
 
     def _setting_changed(self, key, value):
         if key in SETTINGS_KEYS:
             self.update()
             self.last = None
 
-    def _tick(self):
-        cap = self.cap
-        if cap is None:
-            return False
-        try:
-            gw = self.win.get_window()
-            if gw is not None:
-                cap.exclude_sets["pointer"] = {gw.get_xid()}
-            cap.pump()
-            p = cap.pointer()
-            if cap.cursor_serial != self.cursor_seen or self.cursor is None:
-                self.cursor_seen = cap.cursor_serial
-                self.cursor = cap.cursor()
-        except Exception:
-            GLib.idle_add(self.stop)
-            return False
-        if screen_locked(cap):
+    def _turn(self, px, py):
+        cap, win, view = self.cap, self.win, self.magnifier
+        if cap.locked(px, py):
             # A screen lock is on top, and this pointer must not be: give
             # back the real pointer, or there would be none on the lock.
             cap.set_pointer_hidden("pointer", False)
-            if self.win.get_visible():
-                self.win.hide()
+            win.hide()
             self.last = None
-            return True
+            return
         cap.set_pointer_hidden("pointer", True)
-        rect = self.magnifier.view_rect()
-        over_view = False
-        if rect is not None:
-            x, y, w, h = rect
-            over_view = x <= p[0] < x + w and y <= p[1] < y + h
-        if over_view and self.s["show_pointer"]:
-            # The magnified view draws the pointer here.
-            if self.win.get_visible():
-                self.win.hide()
+        rect = view.view_rect()
+        if rect is not None and self.s["show_pointer"] and meet(rect, (px, py, 1, 1)):
+            win.hide()              # the magnified view draws the pointer here
             self.last = None
-            return True
-        parts = self.cache.get(self.cursor, self.cursor_seen, float(self.s["pointer_size"]))
-        if parts is None:
-            return True
-        state = (p, cap.serial, parts)
-        if state == self.last and self.win.get_visible():
+            return
+        ready = self.pictures.get(cap.cursor(), float(self.s["pointer_size"]))
+        if ready is None:
+            return
+        x0, y0, w, h = box = ready.box(px, py)
+        # Over the magnified view, what is under the pointer is the view,
+        # not the desktop below it.
+        over = meet(rect, box) if rect is not None else None
+        now = (px, py, ready, view.drawn if over else None)
+        changed = cap.changes.since(self.seen, box)
+        self.seen = cap.changes.serial
+        if now == self.last and changed == []:
             self._keep_on_top()
-            return True
-        self.last = state
-        x0 = int(round(p[0] - parts.hx))
-        y0 = int(round(p[1] - parts.hy))
-        # Over the magnified view, what is under the pointer is the view:
-        # read it with the view, not the desktop below it.
-        exclude = None
-        if over_view:
-            exclude = cap.exclude - cap.exclude_sets.get("view", set())
-        bg = cap.grab(x0, y0, parts.w, parts.h, exclude=exclude)
-        surf = cairo.ImageSurface.create_for_data(
-            memoryview(bg), cairo.FORMAT_RGB24, parts.w, parts.h, parts.w * 4)
-        cr = cairo.Context(surf)
-        parts.draw(cr, parts.hx, parts.hy, light_background=is_light(bg))
-        surf.flush()
-        self.image = (surf, bg)
-        if self.shaped_for is not parts:
-            self.win.resize(parts.w, parts.h)
-            self.area.set_size_request(parts.w, parts.h)
-            gdk_win = self.win.get_window()
-            gdk_win.shape_combine_region(parts.shape_region(), 0, 0)
-            self.shaped_for = parts
-        self.win.move(x0, y0)
-        if not self.win.get_visible():
-            self.win.show_all()
-            self.win.get_window().shape_combine_region(parts.shape_region(), 0, 0)
-        self.area.queue_draw()
-        self._keep_on_top(force=True)
-        return True
-
-    def _keep_on_top(self, force=False):
-        now = time.monotonic()
-        if not force and now - self.last_raise < 0.1:
             return
-        gw = self.win.get_window() if self.win is not None else None
-        if gw is None or not self.win.get_visible():
-            return
-        mine = {gw.get_xid()}
-        if self.cap.is_on_top(mine):
-            return
-        if screen_locked(self.cap):
-            return       # a screen lock: do not fight it
-        self.last_raise = now
-        gw.raise_()
+        self.last = None                # draw again if this one fails
+        # The screen under it is drawn too, so its edges are smooth.
+        canvas = win.draw_on(w, h)
+        plain = cut([box], over) if over else [box]
+        cap.paint(canvas.pic, [(b[0] - x0, b[1] - y0, b[2], b[3]) for b in plain],
+                  x0, y0, 1.0, smooth=False)
+        if over:
+            view.draw_part(canvas.pic, over, x0, y0)
+        light = True
+        if ready.style == "contrast":
+            light = view.shows_light(over) if over else is_light(cap.grab(*box))
+        ready.draw(canvas, px - x0, py - y0, light)
+        if self.shaped_for is not ready:
+            bitmap = cap.render.bitmap(ready.shape())
+            win.win.shape_mask(shape.SO.Set, shape.SK.Bounding, 0, 0, bitmap)
+            bitmap.free()
+            self.shaped_for = ready
+        win.show(x0, y0, w, h)
+        win.copy(canvas, 0, 0, w, h)
+        self.last = now
+        self._keep_on_top()
 
-    def _draw(self, widget, cr):
-        if self.image is not None:
-            cr.set_source_surface(self.image[0], 0, 0)
-            cr.paint()
-        return False
-
-
-def _make_window():
-    from .view import _popup
-    win = _popup("Sona Magnifier pointer")
-    # A window with an alpha channel gets no drop shadow from the window
-    # manager's compositor (Marco), which would show as a gray haze. The
-    # window is shaped and painted fully opaque, so it looks the same with
-    # or without a compositor.
-    visual = win.get_screen().get_rgba_visual()
-    if visual is not None:
-        win.set_visual(visual)
-    return win
+    def _keep_on_top(self):
+        # (Never above a screen lock: under one, _turn has hidden it.)
+        if self.win.visible and not self.cap.is_on_top({self.win.id}):
+            self.win.raise_(self.cap.top_window(exclude=self.cap.exclude))

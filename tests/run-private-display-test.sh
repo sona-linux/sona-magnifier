@@ -1,14 +1,28 @@
 #!/usr/bin/env bash
-# Tests Sona Magnifier on a private, hidden X display (Xvfb :87), with its
-# own folders, its own message bus and stand-ins for everything that could
+# Tests Sona Magnifier on a private, hidden X display (Xvfb), with its own
+# folders, its own message bus and stand-ins for everything that could
 # speak or change the computer. Nothing reaches the real desktop, sound or
 # screen reader. What would be spoken goes to $SMT/speech.log; pictures of
 # the hidden screen go to $SMT/shots.
+#
+#   tests/run-private-display-test.sh [TEST] [NUMBER]
+#
+# TEST is drive (what it does; the standard), together (with programs that
+# hang, a screen lock, two monitors and so on; 1 or 2 after it does only that
+# half), changes (nothing old is left on the screen; a number after it picks
+# another random order) or bench (how fast it is). Each has a folder,
+# /tmp/smt-TEST (or /tmp/smt-TEST-NUMBER), and a hidden display of its own, so
+# they can run at the same time; but run bench alone, or its numbers mean
+# nothing.
 set -euo pipefail
 
+TEST=${1:-drive}
+[ $# = 0 ] || shift
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-SMT=/tmp/smt
-case "$SMT" in /tmp/smt) ;; *) exit 2;; esac
+[ -f "$SRC/tests/$TEST.py" ] || { echo "There is no test named $TEST"; exit 2; }
+case "$TEST" in *[!a-z]*|"") exit 2;; esac
+case "${1:-}" in *[!0-9]*) echo "Only a number can come after $TEST"; exit 2;; esac
+SMT=/tmp/smt-$TEST${1:+-$1}
 rm -rf "$SMT"
 mkdir -p "$SMT"/{run,home,config,state,data,cache,bin,shots}
 chmod 700 "$SMT/run"
@@ -34,7 +48,7 @@ JSON
 
 env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS \
   -u XDG_CURRENT_DESKTOP -u SONA_MAGNIFIER_KEYS \
-  SMT="$SMT" SMT_SCREEN="${SMT_SCREEN:-1280x800x24}" SMT_DRIVER="${SMT_DRIVER:-drive.py}" \
+  SMT="$SMT" SMT_SCREEN="${SMT_SCREEN:-1280x800x24}" SMT_DRIVER="$TEST.py" \
   PATH="$SMT/bin:$PATH" \
   HOME="$SMT/home" \
   XDG_RUNTIME_DIR="$SMT/run" \
@@ -49,4 +63,4 @@ env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDR
   SONA_MAGNIFIER_DEBUG=1 \
   GSETTINGS_BACKEND=memory \
   GIO_USE_VFS=local \
-  dbus-run-session -- "$SRC/tests/inner.sh"
+  dbus-run-session -- "$SRC/tests/inner.sh" "$@"

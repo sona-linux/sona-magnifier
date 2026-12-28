@@ -42,12 +42,19 @@ class Hotkeys:
         self.d = None
         self.watch = None
         self.bindings = {}        # keycode -> action
+        self.layout = []
         self.failed = []
+
+    def _layout(self):
+        """The keycode of each of our keys, on the keyboard of now."""
+        return [self.d.keysym_to_keycode(XK.string_to_keysym(name))
+                for names, _, _ in KEYS for name in names]
 
     def start(self):
         if self.d is not None:
             return
         self.d = display.Display()
+        self.layout = self._layout()
         self.failed = []
         errors = []
         self.d.set_error_handler(lambda err, req: errors.append(err))
@@ -105,15 +112,15 @@ class Hotkeys:
             return False
 
     def _events(self):
+        changed = False
         while self.d is not None and self.d.pending_events():
             e = self.d.next_event()
             if e.type == X.MappingNotify and e.request == X.MappingKeyboard:
-                # Another keyboard layout: the keys may sit on other
-                # keycodes now. Grab them again.
+                # The first key pressed on another keyboard brings this too,
+                # and right behind it that key press, which must not be lost.
                 self.d.refresh_keyboard_mapping(e)
-                self.stop()
-                self.start()
-                return False        # start() made a new watch
+                changed = True
+                continue
             if e.type not in (X.KeyPress, X.KeyRelease):
                 continue
             action = self.bindings.get(e.detail)
@@ -122,4 +129,9 @@ class Hotkeys:
             self.last_activity = time.monotonic()
             if e.type == X.KeyPress and (e.state & SUPER_ALT) == SUPER_ALT:
                 self.on_action(action)
+        if changed and self.d is not None and self._layout() != self.layout:
+            # The keys sit on other keycodes now. Grab them again.
+            self.stop()
+            self.start()
+            return False            # start() made a new watch
         return True

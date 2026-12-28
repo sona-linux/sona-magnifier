@@ -3,10 +3,12 @@
 White, with a red square at 100..200, a blue square at 600..700 x
 400..500, and a green button at 1000..1200 x 700..760. SIGUSR1 moves the
 keyboard focus to the green button; SIGUSR2 highlights some text (sets
-the PRIMARY selection).
+the PRIMARY selection). SIGHUP moves the focus to the start button, and
+then the program does not answer for 1.5 seconds.
 """
 
 import signal
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -52,6 +54,7 @@ start.grab_focus()
 
 
 def focus_green():
+    start.grab_focus()          # so that it is a change, always
     green.grab_focus()
     return True
 
@@ -61,6 +64,21 @@ def select_text():
     return True
 
 
+def focus_start_and_hang():
+    green.grab_focus()
+    start.grab_focus()
+    GLib.timeout_add(1, hang)
+    return True
+
+
+def hang():
+    print("hangs", flush=True)
+    time.sleep(1.5)
+    print("answers again", flush=True)
+    return False
+
+
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, focus_start_and_hang)
 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, focus_green)
 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, select_text)
 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)

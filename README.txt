@@ -95,22 +95,38 @@ the normal pointer back until the next log in.
 
 The settings are kept in ~/.config/sona-magnifier/settings.json.
 
+IF IT FEELS SLOW
+
+The magnifier needs very little of the computer, and nothing while the
+screen stands still. If everything is slow, not only the magnifier, the
+computer may be too hot: then it slows itself down. Check that its air
+vents are free, and that its fan runs.
+
+"Most updates per second", on the Zoom and view page, says how often the
+view may be drawn. A lower number is less work for the computer, a higher
+one looks smoother.
+
 HOW IT WORKS
 
-The magnifier asks the X server for a picture of each window (the
-Composite extension), and puts them together itself, leaving out its own
-windows. That is why the lens never magnifies itself. The pointer
-styles work the same way: the real pointer is hidden, and the chosen one
-is drawn in a small window that follows the mouse and lets every click
-through. It needs an X11
-desktop, such as Sona's own desktop or MATE. It does not work on Wayland.
+The X server keeps a picture of each window (the Composite extension).
+The magnifier has the graphics chip draw these pictures bigger, and leaves
+out its own windows. That is why the lens never magnifies itself. Only
+what changed is drawn again. The pointer styles work the same way: the
+real pointer is hidden, and the chosen one is drawn in a small window that
+follows the mouse and lets every click through. It needs an X11 desktop,
+such as Sona's own desktop or MATE. It does not work on Wayland.
 
 BUILDING AND TESTING
 
-  nix build                  builds it; the color filter tests run too
-  tests/run-private-display-test.sh
+  nix build                  builds it; the tests that need no screen run too
+  tests/run-private-display-test.sh            tests what it does
+  tests/run-private-display-test.sh together   tests it with a program that
+                             hangs, a screen lock, two monitors and so on
+  tests/run-private-display-test.sh changes    looks for leftovers in the view
+  tests/run-private-display-test.sh bench      measures how fast it is
 
-The second one tests the whole magnifier on a private, hidden display
+The last four test the whole magnifier on a private, hidden display
 (Xvfb), with its own folders, its own message bus, and stand-ins for
-anything that could speak. It never touches the real screen, sound or
-screen reader. Pictures of the hidden screen are saved in /tmp/smt/shots.
+anything that could speak. They never touch the real screen, sound or
+screen reader. Pictures of the hidden screen are saved in
+/tmp/smt-drive/shots.

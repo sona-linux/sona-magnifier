@@ -105,6 +105,28 @@ def setting(key_):
         return json.load(f).get(key_, DEFAULTS.get(key_))
 
 
+def region(x, y, w, h):
+    data = root.get_image(x, y, w, h, X.ZPixmap, 0xffffffff).data
+    a = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+    return a[..., 2].astype(int), a[..., 1].astype(int), a[..., 0].astype(int)
+
+
+def count(x, y, w, h, color, tol=60):
+    r, g, b = region(x, y, w, h)
+    return int(((abs(r - color[0]) <= tol) & (abs(g - color[1]) <= tol)
+                & (abs(b - color[2]) <= tol)).sum())
+
+
+def expect_count(name, x, y, w, h, color, at_least, timeout=6.0):
+    ok = wait_for(lambda: count(x, y, w, h, color) >= at_least, timeout)
+    check(name, ok, "%d pixels of %s, wanted %d" % (count(x, y, w, h, color), color, at_least))
+
+
+def expect_message(name):
+    """The big message shows: yellow letters at the top, in the middle."""
+    expect_count(name, 340, 45, 600, 70, (255, 216, 0), 200, 1.5)
+
+
 # ----- before the magnifier -----
 mouse(150, 150)
 expect_px("test page shows red at 150,150", 150, 150, RED, timeout=10)
@@ -144,9 +166,11 @@ ok = wait_for(lambda: near(px(250, 250), (255, 255, 0)) and near(px(150, 150), (
 check("yellow on blue: red square yellow, page dark blue", ok,
       "%s %s" % (px(250, 250), px(150, 150)))
 shot("4-yellow-on-blue")
-key("super+alt+c")   # white on blue
-key("super+alt+c")   # green on black
-key("super+alt+c")   # normal
+# All the others, however many there are, until it is normal again.
+sys.path.insert(0, os.path.join(T, "src"))
+from sona_magnifier.filters import SCHEME_IDS  # noqa: E402
+for _ in SCHEME_IDS[SCHEME_IDS.index("yellow_on_blue"):]:
+    key("super+alt+c")
 expect_px("after every scheme: back to normal colors", 250, 250, RED)
 check("color scheme saved as normal", setting("color_scheme") == "normal")
 
@@ -160,7 +184,9 @@ expect_spoken("zoom out is said", "message: Zoom 2 times")
 expect_px("zoom 2 again: 450,450 shows the page's 225,225 (white)", 450, 450, WHITE)
 
 # ----- the lens -----
+mouse(640, 90)
 key("super+alt+v")
+expect_message("the lens does not cover the big message")
 expect_spoken("switching to the lens is said", "message: Lens")
 mouse(650, 450)
 expect_px("lens: page's 690,450 (blue) shows at 730,450", 730, 450, BLUE)
@@ -208,25 +234,6 @@ shot("7-focus-followed")
 mag("--off").wait(timeout=10)
 expect_px("--off: the screen is plain again", 150, 150, RED)
 # ----- pointer styles, with the magnifier off -----
-
-
-def region(x, y, w, h):
-    data = root.get_image(x, y, w, h, X.ZPixmap, 0xffffffff).data
-    a = np.frombuffer(data, np.uint8).reshape(h, w, 4)
-    return a[..., 2].astype(int), a[..., 1].astype(int), a[..., 0].astype(int)
-
-
-def count(x, y, w, h, color, tol=60):
-    r, g, b = region(x, y, w, h)
-    return int(((abs(r - color[0]) <= tol) & (abs(g - color[1]) <= tol)
-                & (abs(b - color[2]) <= tol)).sum())
-
-
-def expect_count(name, x, y, w, h, color, at_least, timeout=6.0):
-    ok = wait_for(lambda: count(x, y, w, h, color) >= at_least, timeout)
-    check(name, ok, "%d pixels of %s, wanted %d" % (count(x, y, w, h, color), color, at_least))
-
-
 BLACK = (0, 0, 0)
 mouse(400, 300)
 check("no drawn pointer before the pointer settings", count(395, 295, 90, 120, BLACK) < 20,
@@ -276,6 +283,7 @@ check("a click goes through the pointer to the button under it", ok)
 # Inside the magnified view, the view draws the same inverting pointer.
 mouse(110, 110)
 mag("--on").wait(timeout=10)
+expect_message("turning on: the view does not cover the big message")
 expect_count("magnified inverting pointer shows cyan over the magnified red square",
              440, 400, 150, 200, CYAN, 500)
 shot("15-pointer-invert-magnified")

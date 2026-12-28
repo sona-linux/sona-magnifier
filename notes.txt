@@ -86,14 +86,19 @@ outline, and one that inverts as it goes across text or anything else.
 - Outside the magnified view, the real pointer is hidden (XFixes) and
   the chosen one is drawn in a small override-redirect window. That
   window is shaped to the pointer (X Shape), has an empty input shape so
-  every click goes through, and follows the mouse 60 times a second. It
-  is painted with the real screen under it (read the same way the
-  magnifier reads), so edges are smooth and the inverting and
-  opposite-of-background styles know what is under them. It uses an
-  RGBA visual only so that Marco's compositor gives it no drop shadow.
+  every click goes through, and follows the mouse. It is painted with
+  the real screen under it (drawn the same way as the magnified view),
+  so edges are smooth and the inverting and opposite-of-background
+  styles know what is under them. It uses an RGBA visual only so that
+  Marco's compositor gives it no drop shadow.
 - Inside the magnified view, the view draws the same pointer at the
-  zoom times the size. The inverting style uses cairo's DIFFERENCE
-  operator there.
+  zoom times the size. The inverting style is a fill that inverts,
+  through a mask of the pointer's shape.
+- Each pointer shape is worked out once and kept, at most 8 times as big as
+  the program's own (the X server makes it bigger when needed). The busy
+  pointer, which turns while a program starts, changes its picture up to 60
+  times a second, so a new shape must not take long: cairo mixes the
+  colors, and numpy only grows the outline.
 - capture.py is now shared by the view and the pointer (SharedScreen):
   one Composite redirect, one window list. Each user remembers a change
   number (serial) instead of a shared "dirty" flag. Hiding the real
@@ -108,9 +113,9 @@ outline, and one that inverts as it goes across text or anything else.
   and going back to normal at size 1 stops drawing. The pictures were
   looked at.
 - Limits: the drawn pointer follows the mouse a little behind the
-  hardware pointer (up to about 16 ms plus drawing). In games or
-  programs that grab or warp the pointer it may look odd; Normal style
-  at size 1 turns it off.
+  hardware pointer (one picture, plus drawing). In games or programs
+  that grab or warp the pointer it may look odd; Normal style at size 1
+  turns it off.
 
 KEYS
 
@@ -141,30 +146,74 @@ magnify itself again and again). This is how the program does it:
   or off. The redirect ends when the program quits.
 - It keeps the list and stacking order of the windows from X events, as
   a compositing window manager does (Create, Destroy, Map, Unmap,
-  Configure, Reparent, Circulate). It reads only the part of each window
-  it needs, through composite_name_window_pixmap and get_image, and
-  stacks them itself, with alpha for 32-bit windows. Its own windows are
-  left out. It starts from the top-most solid window that covers the
-  area, so a maximized window costs one read.
-- Damage events say when a window has drawn something, so nothing is
-  read again while the screen does not change.
-- The view windows are GTK popup (override-redirect) windows with an
-  empty input shape, so every click and key goes through to the programs
-  below. They raise themselves above new menus at most 4 times a
-  second. They never fight a window that covers the whole screen (a
-  screen lock) for the top.
+  Configure, Reparent, Circulate). Its own windows are left out. If the
+  order may be wrong, it asks the X server.
+- The X server draws the magnified picture itself, with its RENDER
+  extension, from the windows' own pictures (composite_name_window_pixmap).
+  render.py holds the requests, which python-xlib does not have. So no
+  picture travels to this program and back, and the graphics chip does
+  the work. Every pixel is drawn once: from the top-most window down,
+  each solid window is cut out of what is still to be drawn. See-through
+  (32-bit) windows are drawn over that, if there is a compositor.
+- Only the color filters read the screen into this program (grab). What
+  they have worked out is kept, as a picture of the whole screen on the X
+  server (colored.py). So only what changes, or comes into the view for
+  the first time, is work.
+- Damage events say where a window has drawn something, so only that part
+  of the view is drawn again, and nothing while the screen does not
+  change.
+- The lens's border and the box around the keyboard focus are plain
+  rectangles (focusbox.py works out where), cut out of the picture before
+  the windows are drawn. So they too are drawn once, and never flicker.
+- With two or more monitors, the full screen view fills the monitor that
+  has the pointer (or the focus, when it follows that).
+- The mouse is followed through XInput 2 raw motion events, which also
+  come while a menu is open. A gaming mouse sends 1000 of them a second,
+  so while it moves fast the program stops listening and asks once for
+  every picture instead. A finger on the screen or a program (a head
+  tracker) moves the pointer without such events. The program looks for
+  that 5 times a second, and for every picture while it goes on.
+- SharedScreen in capture.py is the clock: it sleeps until something
+  happens, and everyone draws at most once for each picture the monitor
+  shows, or for every second or third one. The setting "Most updates per
+  second" (90 at first) decides that: 72 on a 144 Hz monitor, 60 on a
+  60 Hz one.
+- The view and the pointer are plain X windows (override-redirect), drawn
+  without GTK, with an empty input shape, so every click and key goes
+  through to the programs below. They raise themselves above new menus
+  at once, but at most 4 times a second above the same window. They never
+  fight a screen lock for the top. That is a window without a window
+  manager that covers the monitor and is above all windows that have one.
+  (Sona's lock, xsecurelock, leaves one pixel free on each side.) Windows
+  with a hole, and the frames that i3 puts around programs, only look like
+  one.
+- When a compositor starts (Marco is started again, for example), the X
+  server makes a window over the whole screen for it. That one is left out,
+  or the view would show nothing else.
+- If something goes wrong with a picture, the program says so on its
+  standard error, shows the real pointer, and goes on with the next one.
 - The real pointer is hidden with XFixes while it is inside the view,
   and drawn magnified from XFixes' pointer picture instead. The X server
   shows it again on its own if the program ends or crashes.
 - filters.py does the colors with numpy lookup tables. A plain invert is
   one XOR. The other filters use a 16-bit pair table, or a brightness
   value turned into a whole 32-bit pixel.
-- hotkeys.py grabs the keys with python-xlib on a separate connection.
+- hotkeys.py grabs the keys with python-xlib on a separate connection. The
+  first key pressed on another keyboard (a person can have two) comes with
+  the message that the layout is new. The keys are only grabbed again if
+  that moved them, or that first key press would be lost.
 - tracking.py listens on AT-SPI for focus and text cursor events. It
-  only listens and changes nothing. Pressing a magnifier key takes the
-  keyboard for a moment, and the program that had it then says "focused"
-  again. Those reports are ignored (the same object twice, or within 0.6
-  seconds of a magnifier key), or the view would jump on every key.
+  only listens and changes nothing. The listening is done by a helper
+  program of its own (python -m sona_magnifier.tracking), because to
+  learn where the focus is it must ask the program that has it, and that
+  can take seconds. The magnifier must not wait for that. The helper ends
+  with the magnifier. A program can say that something has the focus before
+  it has given it a place (GTK then says it is some two billion pixels off
+  the screen); the helper asks again a moment later. Pressing a magnifier
+  key takes the keyboard for a moment, and the program that had it then
+  says "focused" again. Those reports are ignored (the same object twice,
+  or within 0.6 seconds of a magnifier key), or the view would jump on
+  every key.
 - speech.py uses python speechd (speechd-minimal, as Orca does). With
   SONA_MAGNIFIER_SPEECH_LOG=FILE it writes what it would say to FILE and
   never connects to Speech Dispatcher (for tests).
@@ -172,11 +221,16 @@ magnify itself again and again). This is how the program does it:
 Files:
   flake.nix, package.nix   the build; package.nix fits sonaApps as is
   pyproject.toml
+  sona_magnifier/launch.py   the command; it checks for X11 first
   sona_magnifier/app.py      the program, actions, reading aloud
   sona_magnifier/view.py     full screen and lens, drawing, messages
   sona_magnifier/pointer.py  pointer styles, and the window that draws them
-  sona_magnifier/capture.py  reading the screen (Composite, Damage, XFixes)
+  sona_magnifier/capture.py  which windows are where, what changed, and when
+                             to draw (Composite, Damage, XFixes, XInput 2)
+  sona_magnifier/render.py   drawing on the X server (RENDER)
+  sona_magnifier/focusbox.py where the box around the focus goes
   sona_magnifier/filters.py  invert and color schemes
+  sona_magnifier/colored.py  the screen in those colors, kept
   sona_magnifier/hotkeys.py  the Super+Alt keys
   sona_magnifier/tracking.py following focus and text cursor (AT-SPI)
   sona_magnifier/speech.py   Speech Dispatcher
@@ -198,32 +252,49 @@ All the testing was done on a private, hidden display, never on the
 real screen, following ai-rules/on-a-sona-computer.md and LESSONS.md
 section 4.
 
-- nix build runs tests/test_filters.py: 8 tests of the colors. All
-  pass.
+- nix build runs the tests that need no screen: tests/test_filters.py
+  (colors), test_drawing.py (boxes, changes, pointer shapes, kept colors),
+  test_focus_box.py, test_hotkeys.py, test_settings.py and
+  test_tracking.py. All pass.
 - pyflakes on sona_magnifier and tests: clean.
-- tests/run-private-display-test.sh does the following:
-  - It starts Xvfb :87, Marco and a test page of known colors (a
-    private HOME, XDG_RUNTIME_DIR and config in /tmp/smt, a private
-    dbus-run-session and accessibility bus, and stand-ins first on PATH
-    for spd-say, speech-dispatcher, pactl, systemctl, sudo, linda,
-    sona-reader and others). It checks that each stand-in is found
-    first and stops if not.
-  - tests/drive.py presses the real keys with xdotool on :87 and
-    checks pixels on the hidden screen. 68 checks, all pass (the
-    pointer checks are listed under POINTER STYLES): full screen
-    zoom, invert, every color scheme, zoom in and out, the lens (it
-    shows the right place, has its border, and leaves the rest of the
-    screen alone), the lens size keys, reading highlighted text and
-    stopping, following the keyboard focus, the command line, the
-    settings window opening, every control in it having a name on the
-    accessibility bus, turning off, and quitting.
-  - Pictures of the hidden screen are saved in /tmp/smt/shots. They
-    were looked at.
-- Speed at 1920x1080 (SMT_DRIVER=bench.py SMT_SCREEN=1920x1080x24):
-  reading the screen takes about 4 ms at zoom 2 and 1 ms at zoom 4. A
-  whole screen at zoom 1 takes about 12 ms with or without invert, and
-  about 27 ms with a color scheme. SONA_MAGNIFIER_DEBUG=1 prints these
-  timings while it runs.
+- tests/run-private-display-test.sh TEST starts a hidden screen (Xvfb, on
+  a free number), Marco and the magnifier, with a private HOME,
+  XDG_RUNTIME_DIR and config in /tmp/smt-TEST, a private
+  dbus-run-session and accessibility bus, and stand-ins first on PATH for
+  spd-say, speech-dispatcher, pactl, systemctl, sudo, linda, sona-reader
+  and others. It checks that each stand-in is found first and stops if
+  not. The tests can run at the same time, but run bench alone:
+  - drive (tests/drive.py) presses the real keys with xdotool and checks
+    pixels on the hidden screen, over a page of known colors. 78 checks,
+    all pass (the pointer checks are listed under POINTER STYLES): full
+    screen zoom, invert, every color scheme, zoom in and out, the big
+    messages, the lens (it shows the right place, has its border, and
+    leaves the rest of the screen alone), the lens size keys, reading
+    highlighted text and stopping, following the keyboard focus, the
+    command line, the settings window opening, every control in it having
+    a name on the accessibility bus, turning off, and quitting. Pictures
+    of the hidden screen are saved in /tmp/smt-drive/shots. They were
+    looked at.
+  - together (tests/together.py) is about what else can be going on: a key
+    pressed while the magnifier is busy, a program that hangs, the box
+    around the focus, a pointer drawn over the view, a very big pointer, one
+    that a program moves, a screen reader that asks what is under the mouse,
+    a screen lock (a stand-in), two monitors (the magnifier is told so) and
+    GTK at twice its size. 23 checks, all pass. Version 2026.12.21 fails 7
+    of them. "together 1" and "together 2" do half of it each.
+  - changes (tests/changes.py) looks for leftovers. The magnifier draws
+    only what changed, so a mistake there would leave old pieces on the
+    screen. Windows open, move, draw and close at random for a while
+    (tests/restless.py). Then the view is compared, pixel by pixel, with
+    the same view drawn all at once. In every mode, with Marco's
+    compositor and without, and while Marco is started again: 24 checks,
+    all pass. A number after it ("changes 12") picks another random order.
+  - bench (SMT_SCREEN=1920x1080x24) measures the speed, see FASTER
+    DRAWING. SONA_MAGNIFIER_DEBUG=1 prints how many pictures are drawn
+    and how long the program works on each, while it runs.
+- The real screen lock (xsecurelock) was tried on a hidden screen, over the
+  view, a big pointer and the lens: nothing shows over it. So was i3, with a
+  program that fills the screen, and a menu.
 - Nothing from the test was left running.
 
 On the real computer: the user started it from Sona with Linda running.
@@ -231,20 +302,78 @@ Linda kept running. The user used it, switched to the lens, and found it
 good. They had not yet tried the real voices or every key on the real
 desktop when this was written.
 
-Not tested: other screen sizes, two or more monitors (it uses the whole
-X screen as one), HiDPI scaling, MATE and other desktops, Arch, and the
+Not tested: two real monitors, MATE and other desktops, Arch, and the
 real voices recorded and turned into text.
 
 KNOWN LIMITS
 
 - X11 only. It does not work on Wayland (it says so and stops).
-- Windows with a non-rectangular shape are drawn as rectangles.
-- With two or more monitors, full screen covers the whole X screen, not
-  only the monitor the pointer is on.
+- Windows with a non-rectangular shape are drawn as rectangles. Linda's
+  Visual Highlight (off unless chosen) is such a window, with a hole. While
+  it is around something, the magnified view shows an old picture of what is
+  in the hole. To mend that, capture.py must ask for the shape of a window
+  (X Shape, and ShapeNotify when it changes) and leave the hole out.
 - Reading aloud and Linda can talk at the same time, because they are
   separate on purpose. The announcements of changes can be turned off.
-- It is pure Python: at zoom 1 with a color scheme on a big screen it
-  manages about 30 updates a second, not 60.
+- The color schemes are still worked out in Python, but only where
+  something changed. When all of a big screen changes at once (a video at
+  zoom 1 on 1920x1080), that takes about 35 ms, so about 25 pictures a
+  second.
+
+FASTER DRAWING (2026-12-27)
+
+A user said that the computer lagged whenever the magnifier was on, even
+with nothing else running. It is a laptop that gets too hot, and then runs
+at a small part of its speed. At its slowest, the magnifier alone kept one
+processor core more than half busy.
+
+What was slow in version 2026.12.21:
+- Every picture went from the X server to the program, was made bigger
+  there, and went back, at most 30 times a second.
+- It looked where the mouse was at a fixed pace, so a move waited for the
+  next look, and it looked even when nothing happened.
+- Every new pointer picture was worked out again. The busy pointer has up
+  to 60 a second, just when a program starts and the computer is busy.
+- It asked the program with the focus where that is, and waited. A program
+  that did not answer stopped the view for a second and a half.
+- An outline was grown one pixel at a time.
+
+What it does now is told under HOW IT WORKS. Measured on that laptop with
+tests/bench.py (full screen, zoom 6, a pointer 3 times as big), on a hidden
+1920x1080 screen of 60 pictures a second, drawn by its own graphics chip.
+Before is version 2026.12.21 with the color-blind filters and the focus box:
+- From a move of the mouse to the picture: about 30 ms before (at worst 50
+  to 70), 8 ms now (at worst 10 to 18).
+- The same while the busy pointer turns: 42 ms before (at worst 63), 16 ms
+  now (at worst 30).
+- Pictures a second while the mouse moves: 30 before, 60 now. (On a 144 Hz
+  monitor it is 72.)
+- Work of the magnifier for one picture: 6.5 million instructions before,
+  0.6 million now.
+- Work while nothing happens: 25 million instructions a second before, 1.2
+  million now.
+- With inverted colors at zoom 2: 47 ms before, 8 ms now, and while the
+  mouse moves 1,290 million instructions a second before, 34 million now.
+- A new shape of the busy pointer: 60 of them in the first second take 11%
+  of a core, then 1 to 3%. Before, it was 12 to 19% all the time, with half
+  as many pictures.
+- While a program does not answer: 1.5 seconds without a new picture
+  before, no wait now.
+On a screen without a graphics chip (Xvfb), a move takes 65 to 70 ms before
+(at worst 126) and 20 to 23 ms now (at worst 32).
+
+What to remember when changing it:
+- Count the work (tests/bench.py counts instructions), not only the time.
+  A cool computer hides what a hot one cannot do, and a hot one takes ten
+  times as long for the same work from one moment to the next.
+- python-xlib reads events and answers slowly. The two that come with
+  every picture have fast ones of their own in capture.py (_MouseMoved,
+  _WhereIsPointer).
+- After any change to the drawing run "changes" too, with more than one
+  random order. A leftover piece is easy to make and hard to notice.
+- Never ask another program anything in the magnifier itself. It may not
+  answer. Asking GTK for every picture is a lot of work, too.
+- Not tried yet when this was written: a real desktop's own X server.
 
 TO MAKE IT A STANDARD PART OF SONA
 
@@ -299,3 +428,41 @@ found by the private display test were fixed before it was installed:
 - Spin buttons had no accessible names.
 - Inverting the whole screen was too slow (41 ms), and was made faster
   (12 ms).
+
+The faster drawing was written on 2026-12-27 with Claude Code (Claude
+Opus 5.6). The tests found these mistakes on the way:
+
+- The view covered the big messages ("Zoom 4 times").
+- A menu opened quickly after others stayed small, in front of the view,
+  for up to a second.
+- When windows came and went quickly, the program could be wrong about
+  which one is on top. (The old version could, too.)
+- When the focus and the mouse moved at the same moment, the view went
+  with the focus and lost the mouse.
+- A key pressed just when the X server said that the keyboard is another
+  one was lost if the magnifier was busy. (In the old version, too.)
+- At first a new shape of the busy pointer was more work than before, and
+  took most of a core until all of them were known.
+- At first the colors of the whole view were worked out again each time the
+  mouse moved. With twice as many pictures a second, that was more work
+  than before.
+- When something got the focus that its program had only just made, the view
+  jumped to the top left corner, and the focus box was gone. (In the old
+  version, too.)
+
+A second Claude, that had not written it, read all of this twice and tried
+to break it. It found these, and each has a test now:
+
+- When Marco started again, the view showed nothing any more.
+- xsecurelock was not known as a screen lock (one pixel is free on each side
+  of it), and neither was a lock with a window for each monitor. (In the old
+  version, too: the view went above one of xsecurelock's two windows. Nothing
+  showed, because the other one is above everything.)
+- After the X server had not answered for a while, the view waited for a
+  third of that time once more.
+- A pointer moved by a finger or a program was followed only 5 times a
+  second.
+- If a picture could not be drawn, the real pointer stayed hidden.
+- When the view went from full screen to the lens, there was one picture all
+  in black, or in one bright color with a color scheme.
+- Under i3, a program that fills the screen was taken for a screen lock.

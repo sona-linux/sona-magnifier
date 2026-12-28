@@ -18,7 +18,9 @@ DEFAULTS = {
     "pointer_color": "yellow",     # for the "one color" style
     "pointer_outline_color": "black",
     "pointer_outline_width": 3,    # pixels at size 1
-    "frame_rate": 30,
+    "frame_rate": 90,              # at most this many updates per second. On
+                                   # a 144 Hz monitor that makes 72: smooth,
+                                   # and a hot laptop is not slowed by it.
     # Colors
     "invert": False,
     "color_scheme": "normal",

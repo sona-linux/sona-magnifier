@@ -2,7 +2,7 @@
 
 python3.pkgs.buildPythonApplication {
   pname = "sona-magnifier";
-  version = "2026.12.21";
+  version = "2026.12.27";
   pyproject = true;
 
   src = lib.fileset.toSource {
@@ -26,10 +26,17 @@ python3.pkgs.buildPythonApplication {
     install -Dm644 data/sona-magnifier.desktop $out/share/applications/sona-magnifier.desktop
   '';
 
-  # The color filters and the focus box are checked at build time; the rest needs an X server
-  # (tests/run-private-display-test.sh).
+  # What needs no X server is checked at build time; for the rest there is
+  # tests/run-private-display-test.sh.
   nativeCheckInputs = [ python3.pkgs.pytestCheckHook ];
-  enabledTestPaths = [ "tests/test_filters.py" "tests/test_focus_box.py" ];
+  enabledTestPaths = [
+    "tests/test_drawing.py"
+    "tests/test_filters.py"
+    "tests/test_focus_box.py"
+    "tests/test_hotkeys.py"
+    "tests/test_settings.py"
+    "tests/test_tracking.py"
+  ];
 
   meta = {
     description = "Screen magnifier for low vision: full screen or lens, color filters, reads highlighted text aloud";

@@ -9,31 +9,21 @@ import sys
 import time
 
 import cairo
-
-from .focusbox import draw_focus_box, focus_box_rect
 from gi.repository import Gdk, GLib, Gtk
+from Xlib import X
 
 from . import filters
-from .pointer import PartsCache, is_light, screen_locked
+from .capture import cover, monitor_at
+from .colored import ColoredScreen
+from .focusbox import focus_box_lines, focus_box_rect, frame
+from .pointer import PointerPictures, is_light
+from .render import SRC, DirectWindow, cut, meet
 
-# SONA_MAGNIFIER_DEBUG=1 prints how long reading the screen takes.
+BORDER = 8          # pixels around the lens: 6 yellow, 2 black
+
+# SONA_MAGNIFIER_DEBUG=1 prints how many pictures are drawn, and how long
+# this program works on each.
 DEBUG = bool(os.environ.get("SONA_MAGNIFIER_DEBUG"))
-
-# The magnified pointer is made at most this many times its size; above
-# that it is scaled up when drawn.
-POINTER_BUILD_MAX = 6.0
-
-
-def monitor_at(x, y):
-    """(x, y, width, height) of the monitor that holds a point, or None."""
-    display = Gdk.Display.get_default()
-    if display is None:
-        return None
-    mon = display.get_monitor_at_point(int(x), int(y))
-    if mon is None:
-        return None
-    g = mon.get_geometry()
-    return g.x, g.y, g.width, g.height
 
 
 def pointer_position():
@@ -82,10 +72,8 @@ class Toast:
         for w in (self.win, self.label):
             w.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.timer = None
-
-    def xid(self):
-        gw = self.win.get_window()
-        return gw.get_xid() if gw is not None and self.win.get_visible() else None
+        self.win.realize()
+        self.id = self.win.get_window().get_xid()
 
     def show(self, text):
         self.label.set_text(text)
@@ -94,10 +82,11 @@ class Toast:
         # Centred on the monitor the person works on, not across two.
         screen = Gdk.Screen.get_default()
         mx, my, mw = 0, 0, screen.get_width()
+        k = self.win.get_scale_factor()
         p = pointer_position()
-        mon = monitor_at(*p) if p else None
+        mon = monitor_at(p[0] * k, p[1] * k) if p else None
         if mon is not None:
-            mx, my, mw = mon[0], mon[1], mon[2]
+            mx, my, mw = mon[0] // k, mon[1] // k, mon[2] // k
         w, _ = self.win.get_size()
         self.win.move(mx + max(0, (mw - w) // 2), my + 40)
         gw = self.win.get_window()
@@ -119,25 +108,24 @@ class Magnifier:
         self.screen = screen        # the shared screen reader
         self.cap = None
         self.win = None
-        self.area = None
+        self.pictures = None        # the pointer's, made ready
         self.toast = Toast()
         self.active = False
-        self.timer = None
         self.filter = filters.from_settings(settings)
         self.last_pointer = None
-        self.focus_point = None
-        self.focus_pending = False
+        self.moved_at = 0.0             # when the mouse last moved
+        self.focus_point = None         # a place to show next, or None
         self.focus_rect = None          # (x, y, width, height) on the screen
         self.poi = None                 # the point the view shows
         self.edge_origin = None         # for "move at the edge" tracking
-        self.frame = None               # (surface, array, gx, gy, gw, gh)
         self.geom = None                # (win_x, win_y, win_w, win_h, sx, sy, z)
-        self.cursor = None              # the program's pointer picture
-        self.cursor_seen = 0
-        self.seen_serial = 0
-        self.pointer_parts = PartsCache(settings)
-        self.last_raise = 0.0
-        self.force = True
+        self.lines = []                 # drawn over the screen: [(color, boxes), ...]
+        self.colored = None             # the screen in other colors, if chosen
+        self.drawn = 0                  # how many pictures were drawn
+        self.cursor = None              # the program's pointer picture, as drawn
+        self.spot = None                # the box in the view it was drawn in
+        self.seen = 0                   # the last change that was drawn
+        self.force = True               # draw all of it
         self.error = None
         settings.listeners.append(self._setting_changed)
 
@@ -146,128 +134,102 @@ class Magnifier:
     def start(self):
         if self.active:
             return True
-        self.cap = self.screen.acquire("view")
+        self.cap = self.screen.acquire("view", self._turn)
         if self.cap is None:
             self.error = self.screen.error
             return False
         self.error = None
-        self.win = _popup("Sona Magnifier view")
-        self.area = Gtk.DrawingArea()
-        self.area.connect("draw", self._draw)
-        self.win.add(self.area)
+        self.pictures = PointerPictures(self.s, self.cap.render)
+        self._new_window()
         self.active = True
-        self.force = True
-        self.frame = None
         self.cursor = None
-        self.cursor_seen = 0
         self.edge_origin = None
         self.last_pointer = None
-        self.focus_pending = False
-        self._restart_timer()
-        self._tick()
+        self.focus_point = None
+        self.geom = None
         return True
+
+    def _new_window(self):
+        """A lens moves all the time, and the X server must keep a copy of it
+        for that to look smooth. The full screen does not need the copy."""
+        old = self.win
+        self._forget_colored()
+        self.win = DirectWindow(self.cap, "Sona Magnifier view",
+                                straight=self.s["mode"] != "lens")
+        # The old one is on the list of windows until the X server has told that
+        # it is gone. Not ours any more, it would cover the whole screen, empty.
+        self.cap.set_ours("view", {self.win.id, self.toast.id} | ({old.id} if old else set()))
+        self.force = True
+        if old is not None:
+            old.close()
 
     def stop(self):
         if not self.active:
             return
         self.active = False
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
-        if self.win is not None:
-            self.win.destroy()
-            self.win = None
-            self.area = None
-        if self.cap is not None:
-            self.screen.release("view")    # also shows the real pointer
-            self.cap = None
-        self.frame = None
-        self.geom = None
-
-    def _restart_timer(self):
-        if self.timer:
-            GLib.source_remove(self.timer)
-        fps = max(5, min(60, int(self.s["frame_rate"])))
-        self.timer = GLib.timeout_add(int(1000 / fps), self._tick)
+        try:
+            self._forget_colored()
+            self.pictures.free()
+            self.win.close()
+        except Exception:
+            pass                        # the X server is gone already
+        self.win = self.pictures = self.cap = self.geom = None
+        self.colored = None
+        self.screen.release("view")     # also shows the real pointer
+        self.screen.wake()
 
     def _setting_changed(self, key, value):
         if key in ("invert", "color_scheme", "contrast", "brightness"):
             self.filter = filters.from_settings(self.s)
             self.force = True
-        elif key == "frame_rate" and self.active:
-            self._restart_timer()
         elif key in ("mode", "zoom", "lens_width", "lens_height", "tracking",
-                     "smooth", "show_pointer", "pointer_size", "pointer_style",
+                     "smooth", "focus_box", "show_pointer", "pointer_size", "pointer_style",
                      "pointer_color", "pointer_outline_color", "pointer_outline_width"):
             self.edge_origin = None
             self.force = True
 
     # ----- following focus -----
 
-    def focus_moved(self, x, y, kind, rect=None):
-        """The keyboard focus (or the text cursor) moved. The view follows
-        it when that is chosen; the focus box, when chosen, goes to the
-        focused thing either way."""
+    def focus_moved(self, x, y, kind, when, rect=None):
+        """The keyboard focus (or the text cursor) went to x, y. The view
+        follows it when that is chosen, unless the mouse has moved since:
+        then the person is looking there now. The focus box, when chosen,
+        goes to the focused thing (rect) either way."""
         if kind == "focus" and rect is not None:
             self.focus_rect = rect
             if self.s["focus_box"]:
                 self.force = True
+                self.screen.wake()
         if kind == "focus" and not self.s["follow_focus"]:
             return
         if kind == "caret" and not self.s["follow_caret"]:
             return
-        self.focus_point = (x, y)
-        self.focus_pending = True
+        if self.active and when >= self.moved_at:
+            self.focus_point = (x, y)
+            self.screen.wake()
 
-    # ----- the work done many times a second -----
+    # ----- drawing, each time something moved or changed -----
 
     def view_rect(self):
         """Where the magnified view is on the screen, or None."""
-        if not self.active or self.win is None or not self.win.get_visible() \
-                or self.geom is None:
+        if not self.active or not self.win.visible or self.geom is None:
             return None
         return self.geom[:4]
 
-    def _our_ids(self):
-        ids = set()
-        for w in (self.win, self.toast.win):
-            gw = w.get_window() if w is not None else None
-            if gw is not None:
-                ids.add(gw.get_xid())
-        return ids
-
-    def _shown_ids(self):
-        ids = set()
-        if self.win is not None and self.win.get_visible():
-            ids.add(self.win.get_window().get_xid())
-        t = self.toast.xid()
-        if t:
-            ids.add(t)
-        return ids
-
-    def _tick(self):
-        if not self.active or self.cap is None:
-            return False
-        cap = self.cap
-        cap.exclude_sets["view"] = self._our_ids()
-        try:
-            cap.pump()
-            p = cap.pointer()
-        except Exception as exc:          # the X connection broke
-            self.error = str(exc)
-            GLib.idle_add(self.stop)
-            return False
-        s = self.s
+    def _turn(self, px, py):
+        cap, s = self.cap, self.s
+        p = (px, py)
         moved = p != self.last_pointer
         if moved:
+            if self.last_pointer is not None:
+                self.moved_at = time.monotonic()
             self.last_pointer = p
             if s["follow_mouse"] or self.poi is None:
                 self.poi = p
-                self.focus_pending = False
-        if self.focus_pending and self.focus_point is not None:
+                self.focus_point = None     # that was before
+        if self.focus_point is not None:
             self.poi = self.focus_point
-            self.focus_pending = False
-            moved = True
+            self.focus_point = None
         if self.poi is None:
             self.poi = p
 
@@ -275,75 +237,60 @@ class Magnifier:
         full = s["mode"] != "lens"
         if full and z <= 1.0 and self.filter.is_identity:
             # Nothing to magnify or recolor: stay out of the way.
-            if self.win.get_visible():
-                self.win.hide()
+            self.win.hide()
             self._set_pointer_hidden(False)
             self.force = True
-            return True
+            return
+        if full != self.win.straight:
+            self._new_window()
 
         geom = self._geometry(z, full)
         wx, wy, ww, wh, sx, sy, _ = geom
-        gx, gy = int(math.floor(sx)), int(math.floor(sy))
-        gw = int(math.ceil(sx + ww / z)) - gx + 1
-        gh = int(math.ceil(sy + wh / z)) - gy + 1
-
-        if not self.win.get_visible():
-            self.win.move(wx, wy)
-            self.win.resize(ww, wh)
-            self.win.show_all()
-            self.force = True
-        elif self.geom is None or self.geom[:4] != geom[:4]:
-            self.win.move(wx, wy)
-            self.win.resize(ww, wh)
-
-        regrab = (self.force or cap.serial != self.seen_serial or self.frame is None
-                  or self.frame[2:] != (gx, gy, gw, gh))
-        if regrab:
-            t0 = time.monotonic()
-            self.seen_serial = cap.serial
-            img = cap.grab(gx, gy, gw, gh)
-            self.filter.apply(img)
-            surf = cairo.ImageSurface.create_for_data(
-                memoryview(img), cairo.FORMAT_RGB24, gw, gh, gw * 4)
-            self.frame = (surf, img, gx, gy, gw, gh)
+        part = meet(cover(sx, sy, ww / z, wh / z), (0, 0, cap.width, cap.height))
+        changed = cap.changes.since(self.seen, part)
+        self.seen = cap.changes.serial
+        if self.colored is not None:
+            self.colored.look()
+        cursor = cap.cursor() if s["show_pointer"] else None
+        if self._keep_on_top() or self.force:
+            changed = None
+        if changed is None or changed or moved or geom != self.geom \
+                or cursor is not self.cursor:
+            start = time.monotonic()
+            repoint = moved or cursor is not self.cursor
+            whole = changed is None or geom != self.geom
+            self.geom = geom
+            self.cursor = cursor
+            self.force = True           # draw it all again if this one fails
+            self._paint(part, changed, whole, repoint)
+            self.force = False
+            self.drawn += 1
             if DEBUG:
-                self._debug_time(time.monotonic() - t0, gw, gh)
-        if s["show_pointer"] and (cap.cursor_serial != self.cursor_seen or self.cursor is None):
-            self.cursor_seen = cap.cursor_serial
-            self.cursor = cap.cursor()
-            moved = True
-
-        inside = wx <= p[0] < wx + ww and wy <= p[1] < wy + wh
+                self._debug_time(time.monotonic() - start)
+        inside = wx <= px < wx + ww and wy <= py < wy + wh
         # Under a screen lock the view stays below it: the real pointer
         # must show there.
-        self._set_pointer_hidden(inside and not screen_locked(cap))
-        self._keep_on_top()
+        self._set_pointer_hidden(inside and not cap.locked(px, py))
 
-        if regrab or moved or self.force or self.geom != geom:
-            self.geom = geom
-            self.area.queue_draw()
-        self.force = False
-        return True
-
-    def _debug_time(self, seconds, w, h):
+    def _debug_time(self, seconds):
         stats = getattr(self, "_stats", None) or [0, 0.0, time.monotonic()]
         stats[0] += 1
         stats[1] += seconds
         if time.monotonic() - stats[2] >= 5:
-            print("sona-magnifier: %d pictures of %dx%d, %.1f ms each" % (
-                stats[0], w, h, 1000 * stats[1] / stats[0]), file=sys.stderr, flush=True)
+            print("sona-magnifier: %d pictures, %.1f ms of work each" % (
+                stats[0], 1000 * stats[1] / stats[0]), file=sys.stderr, flush=True)
             stats = [0, 0.0, time.monotonic()]
         self._stats = stats
 
     def _geometry(self, z, full):
         cap = self.cap
         W, H = cap.width, cap.height
-        px, py = self.poi
+        # A program can say that its focus is somewhere outside the screen.
+        px, py = min(max(0, self.poi[0]), W - 1), min(max(0, self.poi[1]), H - 1)
         if full:
             # The monitor that holds the point of interest: with two, the
             # view fills that one, not both with the seam in the middle.
-            mon = monitor_at(px, py) or (0, 0, W, H)
-            wx, wy, ww, wh = mon
+            wx, wy, ww, wh = cap.monitor(px, py)
             vw, vh = ww / z, wh / z
             mode = self.s["tracking"]
             if mode == "proportional":
@@ -380,81 +327,146 @@ class Magnifier:
         return (wx, wy, ww, wh, sx, sy, z)
 
     def _set_pointer_hidden(self, hidden):
-        if self.cap is None:
-            return
-        hidden = bool(hidden and self.s["show_pointer"] and self.active
-                      and self.win is not None and self.win.get_visible())
-        self.cap.set_pointer_hidden("view", hidden)
+        self.cap.set_pointer_hidden(
+            "view", bool(hidden and self.s["show_pointer"] and self.win.visible))
 
     def _keep_on_top(self):
         """Stay above other windows (a menu that opens must be magnified, not
-        cover the view), but never fight a screen lock for the top."""
-        now = time.monotonic()
-        if now - self.last_raise < 0.25:
-            return
-        ids = self._shown_ids()
-        # Our other windows (the pointer) may be above the view.
-        if not ids or self.cap.is_on_top(ids, ignore=self.cap.exclude):
-            return
-        if screen_locked(self.cap):
-            return
-        self.last_raise = now
-        self.win.get_window().raise_()
-        t = self.toast.win.get_window()
-        if t is not None and self.toast.win.get_visible():
-            t.raise_()
-
-    # ----- drawing -----
-
-    def _draw(self, widget, cr):
-        cr.set_source_rgb(0, 0, 0)
-        cr.paint()
-        if self.frame is None or self.geom is None:
+        cover the view), but never fight a screen lock for the top. True if
+        something was in front of the view."""
+        if not self.win.visible:
             return False
+        toast = self.toast.win.get_visible()
+        ids = {self.win.id, self.toast.id} if toast else {self.win.id}
+        # Our other windows (the pointer) may be above the view.
+        if self.cap.is_on_top(ids, ignore=self.cap.exclude) \
+                or self.cap.locked(*self.last_pointer):
+            return False
+        if not self.win.raise_(self.cap.top_window(exclude=self.cap.exclude)):
+            return False
+        self._toast_up()
+        return True
+
+    def _toast_up(self):
+        """The message belongs above the view."""
+        if self.toast.win.get_visible():
+            toast = self.cap.d.create_resource_object("window", self.toast.id)
+            toast.configure(stack_mode=X.Above)
+
+    # ----- the picture -----
+
+    def _paint(self, part, changed, whole, repoint):
+        """Draw what is new. part is the part of the screen that shows, and
+        changed the boxes in it that changed (None: all of it). whole: draw
+        the whole view. repoint: the pointer moved or looks different."""
         wx, wy, ww, wh, sx, sy, z = self.geom
-        surf, _, gx, gy, _, _ = self.frame
-        cr.save()
-        cr.scale(z, z)
-        cr.translate(-sx, -sy)
-        cr.set_source_surface(surf, gx, gy)
-        pattern = cr.get_source()
-        pattern.set_filter(cairo.FILTER_GOOD if self.s["smooth"] else cairo.FILTER_NEAREST)
-        cr.paint()
-        cr.restore()
-        if self.s["show_pointer"] and self.cursor is not None and self.last_pointer:
+        s, cap, win = self.s, self.cap, self.win
+        edge = BORDER if s["mode"] == "lens" else 0
+        inside = (edge, edge, ww - 2 * edge, wh - 2 * edge)
+        px, py = self.last_pointer
+
+        # Everything that needs an answer from the X server comes first, so
+        # the drawing itself is one short message.
+        if self.filter.is_identity:
+            self._forget_colored()
+        else:
+            if self.colored is None or self.colored.screen[2:] != (cap.width, cap.height):
+                self._forget_colored()
+                self.colored = ColoredScreen(cap, win)
+            self.colored.show(part, self.filter)
+            cap.render.transform(self.colored.canvas.pic, 1 / z, sx, sy)
+            cap.render.smooth(self.colored.canvas.pic, bool(s["smooth"]))
+        self.lines = self._lines()
+        ready = spot = None
+        light = True
+        if self.cursor is not None:
             # The pointer in the chosen style, magnified with the screen.
-            k = max(1.0, float(self.s["pointer_size"]))
-            # Built at most POINTER_BUILD_MAX times, then scaled when drawn:
-            # built at zoom 32 times size 8 it would take seconds and
-            # gigabytes, each time the pointer's shape changes.
-            built = min(k * z, POINTER_BUILD_MAX)
-            parts = self.pointer_parts.get(self.cursor, self.cursor_seen, built)
-            px, py = self.last_pointer
-            light = True
-            if parts is not None and parts.style == "contrast":
-                img = self.frame[1]
-                w0, h0, xhot, yhot, _ = self.cursor
-                x0 = int(px - xhot * k) - gx
-                y0 = int(py - yhot * k) - gy
-                patch = img[max(0, y0):max(0, y0 + int(h0 * k)),
-                            max(0, x0):max(0, x0 + int(w0 * k))]
-                light = is_light(patch)
-            if parts is not None:
-                cr.save()
-                cr.translate((px - sx) * z, (py - sy) * z)
-                f = k * z / built
-                cr.scale(f, f)
-                parts.draw(cr, 0, 0, light_background=light)
-                cr.restore()
+            k = max(1.0, float(s["pointer_size"]))
+            ready = self.pictures.get(self.cursor, k * z)
+            at = (px - sx) * z, (py - sy) * z
+            spot = meet(ready.box(*at), inside)
+            if spot is not None and ready.style == "contrast":
+                c = self.cursor
+                light = self._light(px - c.xhot * k, py - c.yhot * k, c.w * k, c.h * k)
+
+        if whole:
+            boxes = [(0, 0, ww, wh)]
+        else:
+            boxes = []
+            new = [self.spot] if repoint and self.spot else []
+            for x, y, w, h in changed:
+                # One pixel more on each side: smooth edges reach that far.
+                x0, y0 = math.floor((x - 1 - sx) * z), math.floor((y - 1 - sy) * z)
+                new.append(meet(inside, (x0, y0, math.ceil((x + w + 1 - sx) * z) - x0,
+                                         math.ceil((y + h + 1 - sy) * z) - y0)))
+            for box in filter(None, new):
+                boxes = cut(boxes, box) + [box]
+            if len(boxes) > 20:
+                boxes = [inside]
+
+        if win.show(wx, wy, ww, wh):
+            self._toast_up()
+        if spot is not None and (repoint or any(meet(b, spot) for b in boxes)):
+            # The screen under the pointer, then the pointer, then show both.
+            x, y, w, h = spot
+            canvas = win.draw_on(w, h)
+            self._draw(canvas.pic, [spot], x, y)
+            ready.draw(canvas, at[0] - x, at[1] - y, light)
+            win.copy(canvas, x, y, w, h)
+            boxes = cut(boxes, spot)
+        self._draw(win.pic, boxes)
+        self.spot = spot
+
+    def _lines(self):
+        """The lines over the screen, the top-most first: the lens's border,
+        and the box around the keyboard focus."""
+        _, _, ww, wh, sx, sy, z = self.geom
+        lines = frame(0, 0, ww, wh, BORDER - 2, 2) if self.s["mode"] == "lens" else []
         if self.s["focus_box"] and self.focus_rect is not None:
-            draw_focus_box(cr, focus_box_rect(self.focus_rect, sx, sy, z))
-        if self.s["mode"] == "lens":
-            cr.set_line_width(6)
-            cr.set_source_rgb(1.0, 0.85, 0.0)
-            cr.rectangle(3, 3, ww - 6, wh - 6)
-            cr.stroke()
-            cr.set_line_width(2)
-            cr.set_source_rgb(0, 0, 0)
-            cr.rectangle(7, 7, ww - 14, wh - 14)
-            cr.stroke()
-        return False
+            lines += focus_box_lines(focus_box_rect(self.focus_rect, sx, sy, z))
+        return lines
+
+    def _draw(self, dst, boxes, left=0, top=0):
+        """Draw these boxes of the view, all but the pointer, every pixel
+        once. dst is a picture on the X server to draw on, with its corner
+        at left, top of the view."""
+        render = self.cap.render
+        for color, sides in self.lines:
+            parts = [p for p in (meet(b, side) for b in boxes for side in sides) if p]
+            if parts:
+                render.fill(dst, color, [(x - left, y - top, w, h) for x, y, w, h in parts])
+                for side in sides:
+                    boxes = cut(boxes, side)
+        if self.colored is None:
+            sx, sy, z = self.geom[4:]
+            self.cap.paint(dst, boxes, sx, sy, z, bool(self.s["smooth"]), left, top)
+        else:
+            for x, y, w, h in boxes:
+                render.composite(SRC, self.colored.canvas.pic, dst,
+                                 x, y, x - left, y - top, w, h)
+
+    def _forget_colored(self):
+        if self.colored is not None:
+            self.colored.free()
+            self.colored = None
+
+    def _light(self, x, y, w, h):
+        """Is this box of the screen light, in the colors of the view?"""
+        box = meet((int(x), int(y), max(1, int(w)), max(1, int(h))),
+                   (0, 0, self.cap.width, self.cap.height))
+        return box is None or is_light(self.filter.apply(self.cap.grab(*box)))
+
+    # ----- for a pointer that is drawn over the view, and not in it -----
+
+    def draw_part(self, dst, box, left, top):
+        """Draw what the view shows in this box of the real screen. dst is a
+        picture on the X server, with its corner at left, top there."""
+        wx, wy = self.geom[:2]
+        x, y, w, h = box
+        self._draw(dst, [(x - wx, y - wy, w, h)], left - wx, top - wy)
+
+    def shows_light(self, box):
+        """Is it light, what the view shows in this box of the real screen?"""
+        wx, wy, _, _, sx, sy, z = self.geom
+        x, y, w, h = box
+        return self._light(sx + (x - wx) / z, sy + (y - wy) / z, w / z, h / z)

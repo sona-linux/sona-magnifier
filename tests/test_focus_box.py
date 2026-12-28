@@ -1,6 +1,6 @@
-import cairo
+import numpy as np
 
-from sona_magnifier.focusbox import draw_focus_box, focus_box_rect
+from sona_magnifier.focusbox import focus_box_lines, focus_box_rect
 from sona_magnifier.settings import DEFAULTS
 
 
@@ -22,21 +22,33 @@ def test_magnified_the_box_is_where_the_thing_is_drawn():
 
 
 def test_drawn_yellow_around_and_black_inside():
-    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, 100, 60)
-    cr = cairo.Context(surf)
-    cr.set_source_rgb(1, 1, 1)
-    cr.paint()
-    draw_focus_box(cr, (10, 10, 80, 40))
-    surf.flush()
-    data = surf.get_data()
-    stride = surf.get_stride()
+    picture = np.full((60, 100, 3), 255, np.uint8)
+    for color, sides in focus_box_lines((10, 10, 80, 40)):
+        for x, y, w, h in sides:
+            picture[y:y + h, x:x + w] = color
 
     def at(px, py):
-        i = py * stride + px * 4
-        return data[i + 2], data[i + 1], data[i]    # red, green, blue
+        return tuple(int(v) for v in picture[py, px])   # red, green, blue
 
     r, g, b = at(10, 30)            # on the yellow line
     assert r > 200 and g > 180 and b < 60
     r, g, b = at(13, 30)            # the black line inside it
     assert r < 60 and g < 60 and b < 60
     assert at(50, 30) == (255, 255, 255)    # the thing itself is not covered
+
+
+def test_the_lines_go_all_the_way_around():
+    # Also around something tiny, and between two pixels.
+    for box in ((10, 10, 80, 40), (20.3, 9.6, 7.4, 7.0), (30, 20, 6, 6)):
+        field = np.zeros((60, 100), int)
+        for _, sides in focus_box_lines(box):
+            for x, y, w, h in sides:
+                if w > 0 and h > 0:
+                    field[y:y + h, x:x + w] += 1
+        ys, xs = field.nonzero()
+        outer = field[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        assert (outer[:5] > 0).all() and (outer[-5:] > 0).all()
+        assert (outer[:, :5] > 0).all() and (outer[:, -5:] > 0).all()
+        # 2.5 pixels outside the box, on every side.
+        assert abs(xs.min() - (box[0] - 2.5)) <= 0.5
+        assert abs(ys.max() + 1 - (box[1] + box[3] + 2.5)) <= 0.5

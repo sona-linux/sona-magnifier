@@ -1,6 +1,8 @@
 """The box around the keyboard focus, drawn in the magnified view
 (the "Draw a box around the keyboard focus" setting). Only the arithmetic
-and cairo here, so it is checked when the package builds."""
+here, so it is checked when the package builds."""
+
+YELLOW, BLACK = (255, 217, 0), (0, 0, 0)
 
 
 def focus_box_rect(rect, sx, sy, z):
@@ -13,17 +15,22 @@ def focus_box_rect(rect, sx, sy, z):
     return ((x - sx) * z - pad, (y - sy) * z - pad, w * z + 2 * pad, h * z + 2 * pad)
 
 
-def draw_focus_box(cr, box):
-    """A thick yellow box with a black line inside it, seen on light and on
-    dark alike, like the lens's own border."""
+def frame(x, y, w, h, yellow, black):
+    """The lines of a yellow frame, so many pixels thick, with a black one
+    inside it: seen on light and on dark alike. [(color, the four sides as
+    boxes), ...]"""
+    lines = []
+    for color, thick in ((YELLOW, yellow), (BLACK, black)):
+        lines.append((color, [(x, y, w, thick), (x, y + h - thick, w, thick),
+                              (x, y + thick, thick, h - 2 * thick),
+                              (x + w - thick, y + thick, thick, h - 2 * thick)]))
+        x, y, w, h = x + thick, y + thick, w - 2 * thick, h - 2 * thick
+    return lines
+
+
+def focus_box_lines(box):
+    """A thick yellow box with a black line inside it, like the lens's own
+    border. The middle of the yellow line is at box."""
     x, y, w, h = box
-    cr.save()
-    cr.set_line_width(5)
-    cr.set_source_rgb(1.0, 0.85, 0.0)
-    cr.rectangle(x, y, w, h)
-    cr.stroke()
-    cr.set_line_width(2)
-    cr.set_source_rgb(0, 0, 0)
-    cr.rectangle(x + 3.5, y + 3.5, max(0, w - 7), max(0, h - 7))
-    cr.stroke()
-    cr.restore()
+    left, top = round(x - 2.5), round(y - 2.5)
+    return frame(left, top, round(x + w + 2.5) - left, round(y + h + 2.5) - top, 5, 2)
